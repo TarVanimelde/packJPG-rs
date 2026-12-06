@@ -1,0 +1,14 @@
+[package]
+name = "packjpg-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+description = "WebAssembly (wasm-bindgen) bindings for packjpg"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+js-sys = "0.3.107"
+packjpg = { path = "../packjpg" }
+wasm-bindgen = "=0.2.130"

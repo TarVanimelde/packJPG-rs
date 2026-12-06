@@ -1,0 +1,28 @@
+[package]
+name = "packjpg-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+default = []
+cpp-oracle = ["dep:packjpg-cpp-oracle"]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+packjpg = { path = "../crates/packjpg" }
+packjpg-cpp-oracle = { path = "../crates/packjpg-cpp-oracle", optional = true }
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+doc = false
+
+[[bin]]
+name = "diff_cpp"
+path = "fuzz_targets/diff_cpp.rs"
+doc = false
+required-features = ["cpp-oracle"]

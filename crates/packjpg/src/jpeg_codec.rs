@@ -1,0 +1,2601 @@
+use crate::bitops::{BitReader, BitWriter, ByteReader};
+use crate::context::{
+    read_header_segment, try_zeroed_vec, DecodeHuffTables, EncodeHuffTables, HuffCodes, HuffTree,
+    ImageGeometry, JpegBuffers, JpegType, ScanParams, CoeffStorage, CodecSettings,
+    LEADING_RST_SENTINEL, MAX_HUFF_BYTES,
+};
+use crate::error::{CodecError, ErrorTolerance, StageId, WarningState};
+use crate::math::{
+    b_short, bit_n_i16, bit_n_i32, devli, e_devli, e_envli, envli, fdiv2, jpg_vli_bitlen,
+    lbits_u8, rbits_u8,
+};
+use crate::tables::{CONF_NTRS, CONF_SEGM, CONF_SETS};
+
+const MAX_MCU_GRID: u64 = 16_777_216;
+
+#[inline]
+pub const fn jpg_valid_sos_length(len: usize, ns: usize) -> bool {
+    ns >= 1 && ns <= 4 && len == 8 + 2 * ns
+}
+
+#[inline]
+pub fn jpg_parse_dht_counts(clen: &[u8]) -> Option<usize> {
+    if clen.len() < 16 || clen[0] > 2 {
+        return None;
+    }
+    let mut total = 0i32;
+    let mut kraft = 0i32;
+    for (i, &cnt_u8) in clen[..16].iter().enumerate() {
+        let cnt = i32::from(cnt_u8);
+        total += cnt;
+        kraft = (kraft << 1) + cnt;
+        if kraft > (1i32 << (i + 1)) {
+            return None;
+        }
+    }
+    if total > 256 {
+        return None;
+    }
+    Some(total as usize)
+}
+
+pub enum HuffBuildTarget<'a> {
+    Decode(&'a mut DecodeHuffTables),
+    Encode(&'a mut EncodeHuffTables),
+}
+
+pub fn jpg_build_huffcodes(
+    clen: &[u8],
+    cval: &[u8],
+    mut hc: Option<&mut HuffCodes>,
+    mut ht: Option<&mut HuffTree>,
+    out_max_eobrun: Option<&mut u16>,
+) {
+    let mut local_clen = [0u16; 256];
+    if let Some(hc_ref) = hc.as_deref_mut() {
+        hc_ref.clen.fill(0);
+        hc_ref.cval.fill(0);
+    }
+    if let Some(ht_ref) = ht.as_deref_mut() {
+        ht_ref.l.fill(0);
+        ht_ref.r.fill(0);
+        ht_ref.lut_sym.fill(0);
+        ht_ref.lut_len.fill(0);
+    }
+
+    let mut k = 0usize;
+    let mut code = 0i32;
+    let mut nextfree = 1usize;
+
+    for (i, &cnt_u8) in clen[..16].iter().enumerate() {
+        let len = 1 + i;
+        let cnt = usize::from(cnt_u8);
+        for _ in 0..cnt {
+            let sym = usize::from(cval[k]);
+            if local_clen[sym] == 0 {
+                local_clen[sym] = len as u16;
+                if let Some(hc_ref) = hc.as_deref_mut() {
+                    hc_ref.clen[sym] = len as u16;
+                    hc_ref.cval[sym] = code as u16;
+                }
+            }
+
+            if let Some(ht_ref) = ht.as_deref_mut() {
+                if len <= 9 {
+                    let shift = 9 - len;
+                    let base = (code as usize) << shift;
+                    let count = 1usize << shift;
+                    if base + count <= 512 {
+                        ht_ref.lut_sym[base..base + count].fill(sym as u8);
+                        ht_ref.lut_len[base..base + count].fill(len as u8);
+                    }
+                }
+
+                let mut node = 0usize;
+                let mut tree_ok = true;
+                for b in (1..len).rev() {
+                    if bit_n_i32(code, b as u32) == 1 {
+                        if ht_ref.r[node] == 0 {
+                            if nextfree >= 512 {
+                                tree_ok = false;
+                                break;
+                            }
+                            ht_ref.r[node] = nextfree as u16;
+                            nextfree += 1;
+                        }
+                        node = usize::from(ht_ref.r[node]);
+                    } else {
+                        if ht_ref.l[node] == 0 {
+                            if nextfree >= 512 {
+                                tree_ok = false;
+                                break;
+                            }
+                            ht_ref.l[node] = nextfree as u16;
+                            nextfree += 1;
+                        }
+                        node = usize::from(ht_ref.l[node]);
+                    }
+                    if node >= 512 {
+                        tree_ok = false;
+                        break;
+                    }
+                }
+                if tree_ok {
+                    if bit_n_i32(code, 0) == 1 {
+                        ht_ref.r[node] = (sym + 512) as u16;
+                    } else {
+                        ht_ref.l[node] = (sym + 512) as u16;
+                    }
+                }
+            }
+
+            k += 1;
+            code += 1;
+        }
+        code <<= 1;
+    }
+
+    let mut max_eob = 0u16;
+    for i in (0..=14).rev() {
+        if local_clen[i << 4] > 0 {
+            max_eob = ((2u32 << i) - 1) as u16;
+            break;
+        }
+    }
+    if let Some(hc_ref) = hc {
+        hc_ref.max_eobrun = max_eob;
+    }
+    if let Some(eob_out) = out_max_eobrun {
+        *eob_out = max_eob;
+    }
+}
+
+#[inline(always)]
+pub fn jpg_next_huffcode(huffr: &mut BitReader<'_>, ctree: &HuffTree) -> i32 {
+    if let Some(peek) = huffr.try_peek_9_fast() {
+        let peek = peek as usize;
+        let len = ctree.lut_len[peek];
+        if len > 0 {
+            huffr.consume_fast(u32::from(len));
+            return i32::from(ctree.lut_sym[peek]);
+        }
+    }
+
+    let mut node = 0usize;
+    while node < 512 {
+        node = if huffr.read_bit() == 1 {
+            usize::from(ctree.r[node])
+        } else {
+            usize::from(ctree.l[node])
+        };
+        if node == 0 {
+            break;
+        }
+    }
+    (node as i32) - 512
+}
+
+#[inline]
+fn check_scan_huff_tables_for_scan(
+    geom: &ImageGeometry,
+    scan: &ScanParams,
+    htset: &[[bool; 4]; 2],
+    scnc: usize,
+    stage: StageId,
+) -> Result<(), CodecError> {
+    for &cmp in &scan.cs_cmp[..scan.cs_cmpc] {
+        let ci = &geom.cmpnfo[cmp];
+        let need_dc = matches!(geom.jpegtype, JpegType::Sequential)
+            || ((scan.cs_cmpc > 1 || scan.cs_to == 0) && scan.cs_sah == 0);
+        let need_ac = matches!(geom.jpegtype, JpegType::Sequential)
+            || (scan.cs_cmpc == 1 && scan.cs_to > 0);
+        if (need_dc && !htset[0][ci.huffdc]) || (need_ac && !htset[1][ci.huffac]) {
+            return Err(CodecError::fatal(
+                stage,
+                format!("huffman table missing in scan{scnc}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_scan_layout(
+    geom: &ImageGeometry,
+    scan: &ScanParams,
+    stage: StageId,
+) -> Result<(), CodecError> {
+    match geom.jpegtype {
+        JpegType::Sequential => {
+            if scan.cs_from != 0 || scan.cs_to != 63 || scan.cs_sah != 0 || scan.cs_sal != 0 {
+                return Err(CodecError::fatal(
+                    stage,
+                    "invalid spectral parameters for sequential scan",
+                ));
+            }
+        }
+        JpegType::Progressive => {
+            if (scan.cs_from == 0 && scan.cs_to != 0)
+                || (scan.cs_from > 0 && scan.cs_cmpc != 1)
+                || (scan.cs_sah > 0 && scan.cs_sah != scan.cs_sal + 1)
+            {
+                return Err(CodecError::fatal(
+                    stage,
+                    "invalid progressive scan parameters",
+                ));
+            }
+        }
+        JpegType::Unknown => {
+            return Err(CodecError::fatal(
+                stage,
+                "header information is incomplete",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_scan_progression(
+    geom: &ImageGeometry,
+    scan: &ScanParams,
+    prog_al: &mut [[i8; 64]; 4],
+    stage: StageId,
+) -> Result<(), CodecError> {
+    validate_scan_layout(geom, scan, stage)?;
+    for &cmp in &scan.cs_cmp[..scan.cs_cmpc] {
+        for slot in &mut prog_al[cmp][scan.cs_from..=scan.cs_to] {
+            if scan.cs_sah == 0 {
+                if *slot != -1 {
+                    return Err(CodecError::fatal(
+                        stage,
+                        "duplicate spectral band in scan progression",
+                    ));
+                }
+            } else if *slot != scan.cs_sah as i8 {
+                return Err(CodecError::fatal(
+                    stage,
+                    "invalid successive approximation progression",
+                ));
+            }
+            *slot = scan.cs_sal as i8;
+        }
+    }
+    Ok(())
+}
+
+fn jpg_encode_eobrun(
+    huffw: &mut BitWriter,
+    actbl: &HuffCodes,
+    eobrun: &mut i32,
+    allow_split: bool,
+) -> bool {
+    while *eobrun > 0 {
+        if actbl.max_eobrun == 0 {
+            return false;
+        }
+        let mut best_s: Option<usize> = None;
+        for s in (0..=14).rev() {
+            if actbl.clen[s << 4] > 0 && (1i32 << s) <= *eobrun {
+                best_s = Some(s);
+                break;
+            }
+        }
+        let Some(s) = best_s else {
+            return false;
+        };
+        let max_for_s = (2i32 << s) - 1;
+        let chunk = (*eobrun).min(max_for_s);
+        if !allow_split && chunk < *eobrun {
+            return false;
+        }
+        let hc = s << 4;
+        let n = e_envli(s as u32, chunk) as u16;
+        if !huffw.write_u16(actbl.cval[hc], usize::from(actbl.clen[hc])) {
+            return false;
+        }
+        if !huffw.write_u16(n, s) {
+            return false;
+        }
+        *eobrun -= chunk;
+    }
+    true
+}
+
+#[inline]
+fn jpg_encode_crbits(huffw: &mut BitWriter, storw: &mut Vec<u8>) -> bool {
+    for &bit in storw.iter() {
+        if !huffw.write_bit(bit) {
+            return false;
+        }
+    }
+    storw.clear();
+    true
+}
+
+#[inline]
+fn jpg_decode_block_seq(
+    huffr: &mut BitReader<'_>,
+    dctree: &HuffTree,
+    actree: &HuffTree,
+    block: &mut [i16; 64],
+) -> i32 {
+    let mut eob = 64i32;
+
+    let hc = jpg_next_huffcode(huffr, dctree);
+    if !(0..=12).contains(&hc) {
+        return -1;
+    }
+    let s = hc as u32;
+    let n = huffr.read(s as i32);
+    block[0] = devli(s, n);
+
+    let mut bpos = 1usize;
+    while bpos < 64 {
+        let hc = jpg_next_huffcode(huffr, actree);
+        if hc > 0 {
+            let hc_u8 = hc as u8;
+            let z = lbits_u8(hc_u8, 4) as usize;
+            let s = rbits_u8(hc_u8, 4);
+            if (s == 0 && z != 15) || s > 11 {
+                return -1;
+            }
+            let n = huffr.read(s as i32);
+            if z + bpos >= 64 {
+                return -1;
+            }
+            block[bpos..bpos + z].fill(0);
+            bpos += z;
+            block[bpos] = devli(s, n);
+            bpos += 1;
+        } else if hc == 0 {
+            eob = bpos as i32;
+            break;
+        } else {
+            return -1;
+        }
+    }
+
+    eob
+}
+
+#[inline]
+fn jpg_encode_block_seq(
+    huffw: &mut BitWriter,
+    dctbl: &HuffCodes,
+    actbl: &HuffCodes,
+    dc_diff: i32,
+    block: &[i16; 64],
+) -> i32 {
+    let s = jpg_vli_bitlen(dc_diff) as u32;
+    if s > 12 || dctbl.clen[s as usize] == 0 {
+        return -1;
+    }
+    let n = envli(s, dc_diff) as u16;
+    if !huffw.write_u16(dctbl.cval[s as usize], usize::from(dctbl.clen[s as usize]))
+        || !huffw.write_u16(n, s as usize)
+    {
+        return -1;
+    }
+
+    let mut z = 0usize;
+    for &val in &block[1..64] {
+        if val != 0 {
+            while z >= 16 {
+                if actbl.clen[0xF0] == 0
+                    || !huffw.write_u16(actbl.cval[0xF0], usize::from(actbl.clen[0xF0]))
+                {
+                    return -1;
+                }
+                z -= 16;
+            }
+            let s = jpg_vli_bitlen(i32::from(val)) as u32;
+            if s > 11 {
+                return -1;
+            }
+            let n = envli(s, i32::from(val)) as u16;
+            let hc = (z << 4) + (s as usize);
+            if actbl.clen[hc] == 0
+                || !huffw.write_u16(actbl.cval[hc], usize::from(actbl.clen[hc]))
+                || !huffw.write_u16(n, s as usize)
+            {
+                return -1;
+            }
+            z = 0;
+        } else {
+            z += 1;
+        }
+    }
+    if z > 0
+        && (actbl.clen[0x00] == 0
+            || !huffw.write_u16(actbl.cval[0x00], usize::from(actbl.clen[0x00])))
+    {
+        return -1;
+    }
+
+    (64 - z) as i32
+}
+
+#[inline]
+fn jpg_decode_dc_prg_fs(huffr: &mut BitReader<'_>, dctree: &HuffTree) -> Option<i16> {
+    let hc = jpg_next_huffcode(huffr, dctree);
+    if !(0..=12).contains(&hc) {
+        return None;
+    }
+    let s = hc as u32;
+    let n = huffr.read(s as i32);
+    Some(devli(s, n))
+}
+
+#[inline]
+fn jpg_encode_dc_prg_fs(huffw: &mut BitWriter, dctbl: &HuffCodes, dc_diff: i32) -> bool {
+    let s = jpg_vli_bitlen(dc_diff) as u32;
+    if s > 12 || dctbl.clen[s as usize] == 0 {
+        return false;
+    }
+    let n = envli(s, dc_diff) as u16;
+    huffw.write_u16(dctbl.cval[s as usize], usize::from(dctbl.clen[s as usize]))
+        && huffw.write_u16(n, s as usize)
+}
+
+#[inline]
+fn jpg_decode_ac_prg_fs(
+    huffr: &mut BitReader<'_>,
+    actree: &HuffTree,
+    block: &mut [i16; 64],
+    eobrun: &mut i32,
+    from: usize,
+    to: usize,
+) -> i32 {
+    let mut eob = (to + 1) as i32;
+    let mut bpos = from;
+    while bpos <= to {
+        let hc = jpg_next_huffcode(huffr, actree);
+        if hc < 0 {
+            return -1;
+        }
+        let hc_u8 = hc as u8;
+        let l = lbits_u8(hc_u8, 4) as usize;
+        let r = rbits_u8(hc_u8, 4);
+        if l == 15 || r > 0 {
+            if r > 11 {
+                return -1;
+            }
+            let z = l;
+            if z + bpos > to {
+                return -1;
+            }
+            let n = huffr.read(r as i32);
+            block[bpos..bpos + z].fill(0);
+            bpos += z;
+            block[bpos] = devli(r, n);
+            bpos += 1;
+        } else {
+            eob = bpos as i32;
+            let s = l as u32;
+            let n = huffr.read(s as i32);
+            *eobrun = e_devli(s, n);
+            break;
+        }
+    }
+    eob
+}
+
+#[inline]
+fn jpg_encode_ac_prg_fs(
+    huffw: &mut BitWriter,
+    actbl: &HuffCodes,
+    block: &[i16; 64],
+    eobrun: &mut i32,
+    from: usize,
+    to: usize,
+) -> i32 {
+    let mut z = 0usize;
+    for &val in &block[from..=to] {
+        if val != 0 {
+            if !jpg_encode_eobrun(huffw, actbl, eobrun, true) {
+                return -1;
+            }
+            while z >= 16 {
+                if actbl.clen[0xF0] == 0
+                    || !huffw.write_u16(actbl.cval[0xF0], usize::from(actbl.clen[0xF0]))
+                {
+                    return -1;
+                }
+                z -= 16;
+            }
+            let s = jpg_vli_bitlen(i32::from(val)) as u32;
+            if s > 11 {
+                return -1;
+            }
+            let n = envli(s, i32::from(val)) as u16;
+            let hc = (z << 4) + (s as usize);
+            if actbl.clen[hc] == 0
+                || !huffw.write_u16(actbl.cval[hc], usize::from(actbl.clen[hc]))
+                || !huffw.write_u16(n, s as usize)
+            {
+                return -1;
+            }
+            z = 0;
+        } else {
+            z += 1;
+        }
+    }
+
+    if z > 0 {
+        if actbl.max_eobrun == 0 {
+            return -1;
+        }
+        *eobrun += 1;
+        if *eobrun == i32::from(actbl.max_eobrun) && !jpg_encode_eobrun(huffw, actbl, eobrun, true) {
+            return -1;
+        }
+        return (1 + to - z) as i32;
+    }
+    (1 + to) as i32
+}
+
+#[inline]
+fn jpg_decode_ac_prg_sa(
+    huffr: &mut BitReader<'_>,
+    actree: &HuffTree,
+    block: &mut [i16; 64],
+    eobrun: &mut i32,
+    from: usize,
+    to: usize,
+    trailing_zrl: &mut bool,
+) -> i32 {
+    let mut bpos = from;
+    let mut eob = to as i32;
+    *trailing_zrl = false;
+
+    if *eobrun == 0 {
+        while bpos <= to {
+            let hc = jpg_next_huffcode(huffr, actree);
+            if hc < 0 {
+                return -1;
+            }
+            let hc_u8 = hc as u8;
+            let l = lbits_u8(hc_u8, 4) as i32;
+            let r = rbits_u8(hc_u8, 4);
+            if l == 15 || r > 0 {
+                let mut z = l;
+                let v = if r == 0 {
+                    *trailing_zrl = true;
+                    0i16
+                } else if r == 1 {
+                    *trailing_zrl = false;
+                    let n = huffr.read(1);
+                    if n == 0 { -1 } else { 1 }
+                } else {
+                    return -1;
+                };
+                loop {
+                    if block[bpos] == 0 {
+                        if z > 0 {
+                            z -= 1;
+                        } else {
+                            block[bpos] = v;
+                            bpos += 1;
+                            break;
+                        }
+                    } else {
+                        let n = huffr.read(1) as i16;
+                        block[bpos] = if block[bpos] > 0 { n } else { -n };
+                    }
+                    if bpos >= to {
+                        return -1;
+                    }
+                    bpos += 1;
+                }
+            } else {
+                eob = bpos as i32;
+                let s = l as u32;
+                let n = huffr.read(s as i32);
+                *eobrun = e_devli(s, n);
+                break;
+            }
+        }
+    }
+
+    if *eobrun > 0 {
+        for slot in &mut block[bpos..=to] {
+            if *slot != 0 {
+                let n = huffr.read(1) as i16;
+                *slot = if *slot > 0 { n } else { -n };
+            }
+        }
+    }
+
+    eob
+}
+
+#[inline]
+fn jpg_encode_ac_prg_sa(
+    huffw: &mut BitWriter,
+    storw: &mut Vec<u8>,
+    actbl: &HuffCodes,
+    block: &[i16; 64],
+    eobrun: &mut i32,
+    from: usize,
+    to: usize,
+) -> i32 {
+    let mut eob = from;
+    for bpos in (from..=to).rev() {
+        if block[bpos] == 1 || block[bpos] == -1 {
+            eob = bpos + 1;
+            break;
+        }
+    }
+
+    if eob > from
+        && *eobrun > 0
+        && (!jpg_encode_eobrun(huffw, actbl, eobrun, storw.is_empty())
+            || !jpg_encode_crbits(huffw, storw))
+    {
+        return -1;
+    }
+
+    let mut z = 0usize;
+    for &val in &block[from..eob] {
+        if val == 0 {
+            z += 1;
+            if z == 16 {
+                if actbl.clen[0xF0] == 0
+                    || !huffw.write_u16(actbl.cval[0xF0], usize::from(actbl.clen[0xF0]))
+                    || !jpg_encode_crbits(huffw, storw)
+                {
+                    return -1;
+                }
+                z = 0;
+            }
+        } else if val == 1 || val == -1 {
+            let s = jpg_vli_bitlen(i32::from(val)) as u32;
+            let n = envli(s, i32::from(val)) as u16;
+            let hc = (z << 4) + (s as usize);
+            if actbl.clen[hc] == 0
+                || !huffw.write_u16(actbl.cval[hc], usize::from(actbl.clen[hc]))
+                || !huffw.write_u16(n, s as usize)
+                || !jpg_encode_crbits(huffw, storw)
+            {
+                return -1;
+            }
+            z = 0;
+        } else {
+            if storw.try_reserve(1).is_err() {
+                return -1;
+            }
+            storw.push((val & 1) as u8);
+        }
+    }
+
+    for &val in &block[eob..=to] {
+        if val != 0 {
+            if storw.try_reserve(1).is_err() {
+                return -1;
+            }
+            storw.push((val & 1) as u8);
+        }
+    }
+
+    if eob <= to {
+        if actbl.max_eobrun == 0 {
+            return -1;
+        }
+        *eobrun += 1;
+        if *eobrun == i32::from(actbl.max_eobrun)
+            && (!jpg_encode_eobrun(huffw, actbl, eobrun, storw.is_empty())
+                || !jpg_encode_crbits(huffw, storw))
+        {
+            return -1;
+        }
+    }
+
+    eob as i32
+}
+
+#[inline]
+fn jpg_decode_eobrun_sa(huffr: &mut BitReader<'_>, block: &mut [i16; 64], from: usize, to: usize) {
+    for slot in &mut block[from..=to] {
+        if *slot != 0 {
+            let n = huffr.read(1) as i16;
+            *slot = if *slot > 0 { n } else { -n };
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn jpg_next_mcupos(
+    geom: &ImageGeometry,
+    scan: &ScanParams,
+    mcu: &mut usize,
+    cmp: &mut usize,
+    csc: &mut usize,
+    sub: &mut usize,
+    dpos: &mut usize,
+    rstw: &mut usize,
+) -> i32 {
+    let mut sta = 0i32;
+
+    *sub += 1;
+    if *sub >= geom.cmpnfo[*cmp].mbs {
+        *sub = 0;
+        *csc += 1;
+        if *csc >= scan.cs_cmpc {
+            *csc = 0;
+            *cmp = scan.cs_cmp[0];
+            *mcu += 1;
+            if *mcu >= geom.mcuc {
+                sta = 2;
+            } else if scan.rsti > 0 {
+                *rstw -= 1;
+                if *rstw == 0 {
+                    sta = 1;
+                }
+            }
+        } else {
+            *cmp = scan.cs_cmp[*csc];
+        }
+    }
+
+    let ci = &geom.cmpnfo[*cmp];
+    // Note: ci.v_samp is C++ `sfh` (vertical) and ci.h_samp is C++ `sfv` (horizontal).
+    if ci.v_samp > 1 {
+        let row = (*mcu / geom.mcuh) * ci.v_samp + (*sub / ci.h_samp);
+        let col = (*mcu % geom.mcuh) * ci.h_samp + (*sub % ci.h_samp);
+        *dpos = row * ci.bch + col;
+    } else if ci.h_samp > 1 {
+        *dpos = (*mcu * ci.mbs) + *sub;
+    } else {
+        *dpos = *mcu;
+    }
+
+    sta
+}
+
+#[inline(always)]
+fn jpg_next_mcuposn(
+    geom: &ImageGeometry,
+    scan: &ScanParams,
+    cmp: usize,
+    dpos: &mut usize,
+    rstw: &mut usize,
+) -> i32 {
+    *dpos += 1;
+    let ci = &geom.cmpnfo[cmp];
+
+    if ci.bch != ci.nch && (*dpos % ci.bch) == ci.nch {
+        *dpos += ci.bch - ci.nch;
+    }
+    if ci.bcv != ci.ncv && (*dpos / ci.bch) == ci.ncv {
+        *dpos = ci.bc;
+    }
+
+    if *dpos >= ci.bc {
+        return 2;
+    }
+    if scan.rsti > 0 {
+        *rstw -= 1;
+        if *rstw == 0 {
+            return 1;
+        }
+    }
+    0
+}
+
+#[inline(always)]
+fn jpg_skip_eobrun(
+    geom: &ImageGeometry,
+    scan: &ScanParams,
+    cmp: usize,
+    dpos: &mut usize,
+    rstw: &mut usize,
+    eobrun: &mut i32,
+) -> i32 {
+    let count = *eobrun;
+    *eobrun = 0;
+    for _ in 0..count {
+        if jpg_next_mcuposn(geom, scan, cmp, dpos, rstw) != 0 {
+            return -1;
+        }
+    }
+    0
+}
+
+pub fn jpg_parse_jfif(
+    geom: &mut ImageGeometry,
+    scan: &mut ScanParams,
+    mut huff: Option<HuffBuildTarget<'_>>,
+    warnings: &mut WarningState,
+    segment: &[u8],
+    from_pjg: bool,
+    stage: StageId,
+) -> Result<(), CodecError> {
+    let len = segment.len();
+    if len < 4 {
+        return Err(CodecError::fatal(stage, "unexpected end of header data"));
+    }
+    let marker_type = segment[1];
+    let mut hpos = 4usize;
+
+    match marker_type {
+        0xC4 => {
+            while hpos < len {
+                if hpos + 17 > len {
+                    break;
+                }
+                let lval = lbits_u8(segment[hpos], 4) as usize;
+                let rval = rbits_u8(segment[hpos], 4) as usize;
+                if lval >= 2 || rval >= 4 {
+                    break;
+                }
+                hpos += 1;
+                let Some(sym_count) = jpg_parse_dht_counts(&segment[hpos..]) else {
+                    break;
+                };
+                let skip = 16 + sym_count;
+                if hpos + skip > len {
+                    break;
+                }
+
+                if !from_pjg {
+                    let mut seen = [false; 256];
+                    for &sym in &segment[hpos + 16..hpos + 16 + sym_count] {
+                        let s = usize::from(sym);
+                        if seen[s] {
+                            warnings.record(
+                                stage,
+                                "reconstruction of inefficient coding not supported",
+                            );
+                            break;
+                        }
+                        seen[s] = true;
+                    }
+                }
+
+                if let Some(ref mut target) = huff {
+                    let clen = &segment[hpos..hpos + 16];
+                    let cval = &segment[hpos + 16..hpos + 16 + sym_count];
+                    match target {
+                        HuffBuildTarget::Decode(d) => {
+                            let mut max_eob = 0u16;
+                            jpg_build_huffcodes(
+                                clen,
+                                cval,
+                                None,
+                                Some(&mut d.trees[lval][rval]),
+                                Some(&mut max_eob),
+                            );
+                            d.max_eobrun[lval][rval] = max_eob;
+                            d.htset[lval][rval] = true;
+                        }
+                        HuffBuildTarget::Encode(e) => {
+                            jpg_build_huffcodes(
+                                clen,
+                                cval,
+                                Some(&mut e.codes[lval][rval]),
+                                None,
+                                None,
+                            );
+                            e.htset[lval][rval] = true;
+                        }
+                    }
+                }
+
+                hpos += skip;
+            }
+            if hpos != len {
+                return Err(CodecError::fatal(stage, "size mismatch in dht marker"));
+            }
+            Ok(())
+        }
+        0xDB => {
+            while hpos < len {
+                let lval = lbits_u8(segment[hpos], 4) as usize;
+                let rval = rbits_u8(segment[hpos], 4) as usize;
+                if lval >= 2 || rval >= 4 {
+                    break;
+                }
+                hpos += 1;
+                if lval == 0 {
+                    if hpos + 64 > len {
+                        break;
+                    }
+                    for i in 0..64 {
+                        let q = u16::from(segment[hpos + i]);
+                        geom.qtables[rval][i] = q;
+                        if q == 0 {
+                            return Err(CodecError::fatal(
+                                stage,
+                                "invalid quantization value in dqt marker",
+                            ));
+                        }
+                    }
+                    hpos += 64;
+                } else {
+                    if hpos + 128 > len {
+                        break;
+                    }
+                    for i in 0..64 {
+                        let q = b_short(segment[hpos + 2 * i], segment[hpos + 2 * i + 1]);
+                        geom.qtables[rval][i] = q;
+                        if q == 0 {
+                            return Err(CodecError::fatal(
+                                stage,
+                                "invalid quantization value in dqt marker",
+                            ));
+                        }
+                    }
+                    hpos += 128;
+                }
+            }
+            if hpos != len {
+                return Err(CodecError::fatal(stage, "size mismatch in dqt marker"));
+            }
+            Ok(())
+        }
+        0xDD => {
+            if hpos + 2 != len {
+                return Err(CodecError::fatal(stage, "size mismatch in dri marker"));
+            }
+            scan.rsti = usize::from(b_short(segment[hpos], segment[hpos + 1]));
+            Ok(())
+        }
+        0xDA => {
+            if hpos + 1 > len {
+                return Err(CodecError::fatal(stage, "size mismatch in sos marker"));
+            }
+            let cs_cmpc = usize::from(segment[hpos]);
+            if cs_cmpc == 0 || cs_cmpc > geom.cmpc {
+                return Err(CodecError::fatal(
+                    stage,
+                    format!(
+                        "{cs_cmpc} components in scan, only {} are allowed",
+                        geom.cmpc
+                    ),
+                ));
+            }
+            scan.cs_cmpc = cs_cmpc;
+            hpos += 1;
+            if !jpg_valid_sos_length(len, cs_cmpc) {
+                return Err(CodecError::fatal(stage, "size mismatch in sos marker"));
+            }
+            for i in 0..cs_cmpc {
+                let jid = segment[hpos];
+                let Some(cmp) = (0..geom.cmpc).position(|c| geom.cmpnfo[c].jid == jid) else {
+                    return Err(CodecError::fatal(
+                        stage,
+                        "component id mismatch in start-of-scan",
+                    ));
+                };
+                if scan.cs_cmp[..i].contains(&cmp) {
+                    return Err(CodecError::fatal(
+                        stage,
+                        "duplicate component in start-of-scan",
+                    ));
+                }
+                scan.cs_cmp[i] = cmp;
+                let huffdc = lbits_u8(segment[hpos + 1], 4) as usize;
+                let huffac = rbits_u8(segment[hpos + 1], 4) as usize;
+                if huffdc >= 4 || huffac >= 4 {
+                    return Err(CodecError::fatal(
+                        stage,
+                        "huffman table number mismatch",
+                    ));
+                }
+                geom.cmpnfo[cmp].huffdc = huffdc;
+                geom.cmpnfo[cmp].huffac = huffac;
+                hpos += 2;
+            }
+            scan.cs_from = usize::from(segment[hpos]);
+            scan.cs_to = usize::from(segment[hpos + 1]);
+            scan.cs_sah = lbits_u8(segment[hpos + 2], 4) as u8;
+            scan.cs_sal = rbits_u8(segment[hpos + 2], 4) as u8;
+            if scan.cs_from > scan.cs_to || scan.cs_from > 63 || scan.cs_to > 63 {
+                return Err(CodecError::fatal(
+                    stage,
+                    "spectral selection parameter out of range",
+                ));
+            }
+            if scan.cs_sah >= 12 || scan.cs_sal >= 12 {
+                return Err(CodecError::fatal(
+                    stage,
+                    "successive approximation parameter out of range",
+                ));
+            }
+            Ok(())
+        }
+        0xC0..=0xC2 => {
+            if !matches!(geom.jpegtype, JpegType::Unknown) {
+                return Err(CodecError::fatal(stage, "multiple sof markers in header"));
+            }
+            geom.jpegtype = if marker_type == 0xC2 {
+                JpegType::Progressive
+            } else {
+                JpegType::Sequential
+            };
+            if hpos + 6 > len {
+                return Err(CodecError::fatal(stage, "size mismatch in sof marker"));
+            }
+            let precision = segment[hpos];
+            if precision != 8 {
+                return Err(CodecError::fatal(
+                    stage,
+                    format!("{precision} bit data precision is not supported"),
+                ));
+            }
+            geom.imgheight = usize::from(b_short(segment[hpos + 1], segment[hpos + 2]));
+            geom.imgwidth = usize::from(b_short(segment[hpos + 3], segment[hpos + 4]));
+            geom.cmpc = usize::from(segment[hpos + 5]);
+            if geom.imgwidth == 0 || geom.imgheight == 0 {
+                return Err(CodecError::fatal(
+                    stage,
+                    format!(
+                        "resolution is {}x{}, possible malformed JPEG",
+                        geom.imgwidth, geom.imgheight
+                    ),
+                ));
+            }
+            if geom.cmpc == 0 || geom.cmpc > 4 {
+                return Err(CodecError::fatal(
+                    stage,
+                    format!("image has {} components, 1..4 are supported", geom.cmpc),
+                ));
+            }
+            hpos += 6;
+            if hpos + geom.cmpc * 3 != len {
+                return Err(CodecError::fatal(stage, "size mismatch in sof marker"));
+            }
+            for cmp in 0..geom.cmpc {
+                let jid = segment[hpos];
+                if (0..cmp).any(|prev| geom.cmpnfo[prev].jid == jid) {
+                    return Err(CodecError::fatal(
+                        stage,
+                        "duplicate component id in sof marker",
+                    ));
+                }
+                geom.cmpnfo[cmp].jid = jid;
+                let h_samp = lbits_u8(segment[hpos + 1], 4) as usize;
+                let v_samp = rbits_u8(segment[hpos + 1], 4) as usize;
+                if !(1..=4).contains(&h_samp) || !(1..=4).contains(&v_samp) {
+                    return Err(CodecError::fatal(
+                        stage,
+                        "invalid sampling factor in sof marker",
+                    ));
+                }
+                let qidx = segment[hpos + 2];
+                if qidx >= 4 {
+                    return Err(CodecError::fatal(
+                        stage,
+                        "quantization table index out of range",
+                    ));
+                }
+                geom.cmpnfo[cmp].h_samp = h_samp;
+                geom.cmpnfo[cmp].v_samp = v_samp;
+                geom.cmpnfo[cmp].qtable_idx = Some(qidx);
+                hpos += 3;
+            }
+            Ok(())
+        }
+        0xC3 => Err(CodecError::fatal(
+            stage,
+            "sof3 marker found, image is coded lossless",
+        )),
+        0xC5 => Err(CodecError::fatal(
+            stage,
+            "sof5 marker found, image is coded diff. sequential",
+        )),
+        0xC6 => Err(CodecError::fatal(
+            stage,
+            "sof6 marker found, image is coded diff. progressive",
+        )),
+        0xC7 => Err(CodecError::fatal(
+            stage,
+            "sof7 marker found, image is coded diff. lossless",
+        )),
+        0xC9 => Err(CodecError::fatal(
+            stage,
+            "sof9 marker found, image is coded arithm. sequential",
+        )),
+        0xCA => Err(CodecError::fatal(
+            stage,
+            "sof10 marker found, image is coded arithm. progressive",
+        )),
+        0xCB => Err(CodecError::fatal(
+            stage,
+            "sof11 marker found, image is coded arithm. lossless",
+        )),
+        0xCD => Err(CodecError::fatal(
+            stage,
+            "sof13 marker found, image is coded arithm. diff. sequential",
+        )),
+        0xCE => Err(CodecError::fatal(
+            stage,
+            "sof14 marker found, image is coded arithm. diff. progressive",
+        )),
+        0xCF => Err(CodecError::fatal(
+            stage,
+            "sof15 marker found, image is coded arithm. diff. lossless",
+        )),
+        0xE0..=0xEF | 0xFE => Ok(()),
+        0xD0..=0xD7 => Err(CodecError::fatal(stage, "rst marker found out of place")),
+        0xD8 => Err(CodecError::fatal(stage, "soi marker found out of place")),
+        0xD9 => Err(CodecError::fatal(stage, "eoi marker found out of place")),
+        other => {
+            if !from_pjg {
+                warnings.record(stage, format!("unknown marker found: FF {:2X}", other));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn jpg_setup_imginfo(
+    hdrdata: &[u8],
+    huff_len: usize,
+    stream_bytes: usize,
+    geom: &mut ImageGeometry,
+    scan: &mut ScanParams,
+    coeffs: &mut CoeffStorage,
+    settings: &mut CodecSettings,
+    warnings: &mut WarningState,
+    from_pjg: bool,
+    stage: StageId,
+) -> Result<(), CodecError> {
+    let mut hpos = 0usize;
+    let mut sos_dc_list = [0u8; 32];
+    let mut sos_dc_cnt = 0usize;
+
+    while hpos < hdrdata.len() {
+        let (seg_type, len) = read_header_segment(hdrdata, hpos)?;
+        if seg_type != 0xDA && seg_type != 0xC4 && seg_type != 0xDD {
+            jpg_parse_jfif(
+                geom,
+                scan,
+                None,
+                warnings,
+                &hdrdata[hpos..hpos + len],
+                from_pjg,
+                stage,
+            )?;
+        } else if seg_type == 0xDA && len >= 10 {
+            let ns = usize::from(hdrdata[hpos + 4]);
+            if jpg_valid_sos_length(len, ns) {
+                let ss = hdrdata[hpos + 5 + 2 * ns];
+                let ah = (hdrdata[hpos + 7 + 2 * ns] >> 4) & 0x0F;
+                if ss == 0 && ah == 0 {
+                    for k in 0..ns {
+                        if sos_dc_cnt < sos_dc_list.len() {
+                            sos_dc_list[sos_dc_cnt] = hdrdata[hpos + 5 + 2 * k];
+                            sos_dc_cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+        hpos += len;
+    }
+
+    if geom.cmpc == 0 {
+        return Err(CodecError::fatal(
+            stage,
+            "header contains incomplete information",
+        ));
+    }
+    for cmp in 0..geom.cmpc {
+        let ci = &geom.cmpnfo[cmp];
+        let Some(qidx) = ci.qtable_idx else {
+            return Err(CodecError::fatal(stage, "header information is incomplete"));
+        };
+        if !(1..=4).contains(&ci.v_samp)
+            || !(1..=4).contains(&ci.h_samp)
+            || geom.qtables[usize::from(qidx)][0] == 0
+            || matches!(geom.jpegtype, JpegType::Unknown)
+        {
+            return Err(CodecError::fatal(stage, "header information is incomplete"));
+        }
+    }
+
+    for cmp in 0..geom.cmpc {
+        if geom.cmpnfo[cmp].v_samp > geom.max_v_samp {
+            geom.max_v_samp = geom.cmpnfo[cmp].v_samp;
+        }
+        if geom.cmpnfo[cmp].h_samp > geom.max_h_samp {
+            geom.max_h_samp = geom.cmpnfo[cmp].h_samp;
+        }
+    }
+    // max_v_samp = max(V_i) (C++ sfhm -> vertical MCU pixels), max_h_samp = max(H_i) (C++ sfvm -> horizontal MCU pixels).
+    let mcu_px_v = 8 * geom.max_v_samp;
+    let mcu_px_h = 8 * geom.max_h_samp;
+    geom.mcuv = geom.imgheight.div_ceil(mcu_px_v);
+    geom.mcuh = geom.imgwidth.div_ceil(mcu_px_h);
+    if (geom.mcuv as u64).saturating_mul(geom.mcuh as u64) > MAX_MCU_GRID {
+        return Err(CodecError::fatal(
+            stage,
+            "image dimensions exceed maximum supported size",
+        ));
+    }
+    geom.mcuc = geom.mcuv * geom.mcuh;
+
+    let sb = stream_bytes as u64;
+    let mut max_blocks = if sb == 0 {
+        MAX_MCU_GRID
+    } else {
+        let scaled = if sb <= (MAX_MCU_GRID / 1536) {
+            sb * 1536
+        } else {
+            MAX_MCU_GRID
+        };
+        scaled.clamp(4096, MAX_MCU_GRID)
+    };
+
+    if !from_pjg {
+        let huff_bytes = huff_len as u64;
+        let huff_scaled = if huff_bytes <= (MAX_MCU_GRID / 64) {
+            huff_bytes * 64
+        } else {
+            MAX_MCU_GRID
+        };
+        if matches!(geom.jpegtype, JpegType::Sequential) {
+            max_blocks = huff_scaled.clamp(4096, MAX_MCU_GRID);
+        } else if matches!(geom.jpegtype, JpegType::Progressive) {
+            let mut sos_dc_jids = 0u32;
+            for &jid in &sos_dc_list[..sos_dc_cnt] {
+                for (cmp, ci) in geom.cmpnfo[..geom.cmpc].iter().enumerate() {
+                    if ci.jid == jid {
+                        sos_dc_jids |= 1u32 << cmp;
+                    }
+                }
+            }
+            let full_dc_mask = (1u32 << geom.cmpc) - 1;
+            if (sos_dc_jids & full_dc_mask) == full_dc_mask {
+                max_blocks = huff_scaled.clamp(4096, MAX_MCU_GRID);
+            } else {
+                warnings.record_if_none(stage, "incomplete progressive scan script");
+                if warnings.should_abort(settings.err_tol) {
+                    return Err(warnings.clone().into_error());
+                }
+                max_blocks = huff_scaled.clamp(262_144, MAX_MCU_GRID);
+            }
+        }
+    }
+
+    let mut total_blocks = 0u64;
+    for cmp in 0..geom.cmpc {
+        let h_samp = geom.cmpnfo[cmp].h_samp;
+        let v_samp = geom.cmpnfo[cmp].v_samp;
+        let mbs = h_samp * v_samp;
+        let bcv = geom.mcuv * v_samp;
+        let bch = geom.mcuh * h_samp;
+        let cmp_bc = (bcv as u64) * (bch as u64);
+        total_blocks += cmp_bc;
+        if cmp_bc == 0 || total_blocks > max_blocks {
+            return Err(CodecError::fatal(
+                stage,
+                "image dimensions exceed maximum supported size",
+            ));
+        }
+        let ncv = (((geom.imgheight as u64) * (v_samp as u64) + ((mcu_px_v - 1) as u64))
+            / (mcu_px_v as u64)) as usize;
+        let nch = (((geom.imgwidth as u64) * (h_samp as u64) + ((mcu_px_h - 1) as u64))
+            / (mcu_px_h as u64)) as usize;
+
+        let ci = &mut geom.cmpnfo[cmp];
+        ci.mbs = mbs;
+        ci.bcv = bcv;
+        ci.bch = bch;
+        ci.bc = cmp_bc as usize;
+        ci.ncv = ncv;
+        ci.nch = nch;
+        ci.nc = ncv * nch;
+        ci.sid = if geom.cmpc <= 3 { cmp } else { 0 };
+    }
+
+    for cmp in 0..geom.cmpc {
+        let bc = geom.cmpnfo[cmp].bc;
+        for slot in &mut coeffs.colldata[cmp] {
+            *slot = try_zeroed_vec(bc)?;
+        }
+        coeffs.zdstdata[cmp] = try_zeroed_vec(bc)?;
+        coeffs.eobxhigh[cmp] = try_zeroed_vec(bc)?;
+        coeffs.eobyhigh[cmp] = try_zeroed_vec(bc)?;
+        coeffs.zdstxlow[cmp] = try_zeroed_vec(bc)?;
+        coeffs.zdstylow[cmp] = try_zeroed_vec(bc)?;
+    }
+
+    if settings.auto_set {
+        settings.segm_cnt = [10; 4];
+        settings.nois_trs = [6; 4];
+        for cmp in 0..geom.cmpc {
+            let sid = geom.cmpnfo[cmp].sid;
+            let bc = geom.cmpnfo[cmp].bc as u32;
+            let mut i = 0usize;
+            while CONF_SETS[i][sid] > bc {
+                i += 1;
+            }
+            settings.segm_cnt[cmp] = CONF_SEGM[i][sid];
+            settings.nois_trs[cmp] = CONF_NTRS[i][sid];
+        }
+    }
+
+    Ok(())
+}
+
+pub fn jpg_rebuild_header(hdrdata: &mut Vec<u8>) -> Result<(), CodecError> {
+    let mut rebuilt = Vec::new();
+    let mut hpos = 0usize;
+    while hpos < hdrdata.len() {
+        let (seg_type, len) = read_header_segment(hdrdata, hpos)?;
+        if matches!(
+            seg_type,
+            0xDA | 0xC4 | 0xDB | 0xC0 | 0xC1 | 0xC2 | 0xDD
+        ) {
+            rebuilt
+                .try_reserve(len)
+                .map_err(|_| CodecError::OutOfMemory)?;
+            rebuilt.extend_from_slice(&hdrdata[hpos..hpos + len]);
+        }
+        hpos += len;
+    }
+    *hdrdata = rebuilt;
+    Ok(())
+}
+
+pub fn read_jpeg(
+    reader: &mut ByteReader<'_>,
+    bufs: &mut JpegBuffers,
+    geom: &mut ImageGeometry,
+    scan: &mut ScanParams,
+    coeffs: &mut CoeffStorage,
+    settings: &mut CodecSettings,
+    warnings: &mut WarningState,
+) -> Result<(), CodecError> {
+    let stage = StageId::ReadJpeg;
+    let mut seg_type = 0x00u8;
+    let mut crst: u32;
+    let mut cpos: u32;
+
+    bufs.scnc = 0;
+    bufs.scnp.clear();
+    bufs.scnp.push(0);
+    bufs.rstp.clear();
+    let mut rst_order_err = false;
+
+    let mut hdrw = Vec::<u8>::new();
+    let mut huffw = Vec::<u8>::new();
+    let init_huff_cap = reader.total_len().min(16 << 20);
+    let _ = huffw.try_reserve(init_huff_cap);
+    bufs.hdrdata.clear();
+    bufs.huffdata.clear();
+    bufs.grbgdata.clear();
+
+    let mut scan_rst = Vec::<u32>::new();
+    let mut seg_first_two = [0u8; 2];
+
+    loop {
+        if seg_type == 0xDA {
+            cpos = 0;
+            crst = 0;
+            let scan_start = huffw.len();
+            scan_rst.clear();
+
+            loop {
+                let rem = reader.remaining();
+                if !rem.is_empty() {
+                    let ff_pos = rem.iter().position(|&b| b == 0xFF);
+                    let run = ff_pos.unwrap_or(rem.len());
+                    if run > 0 {
+                        crst = 0;
+                        if huffw.len().saturating_add(run) > MAX_HUFF_BYTES {
+                            return Err(CodecError::fatal(
+                                stage,
+                                "coded image data exceeds maximum supported size",
+                            ));
+                        }
+                        huffw
+                            .try_reserve(run)
+                            .map_err(|_| CodecError::OutOfMemory)?;
+                        huffw.extend_from_slice(&rem[..run]);
+                        reader.skip(run);
+                    }
+                    if ff_pos.is_none() {
+                        break;
+                    }
+                }
+
+                let Some(b) = reader.read_byte() else {
+                    break;
+                };
+                if b == 0xFF {
+                    let Some(next_b) = reader.read_byte() else {
+                        break;
+                    };
+                    if next_b == 0x00 {
+                        crst = 0;
+                        if huffw.len() >= MAX_HUFF_BYTES {
+                            return Err(CodecError::fatal(
+                                stage,
+                                "coded image data exceeds maximum supported size",
+                            ));
+                        }
+                        huffw
+                            .try_reserve(1)
+                            .map_err(|_| CodecError::OutOfMemory)?;
+                        huffw.push(0xFF);
+                    } else if u32::from(next_b) == 0xD0 + (cpos % 8) {
+                        let cur_written = huffw.len();
+                        scan_rst.push(if cur_written > scan_start {
+                            (cur_written - 1) as u32
+                        } else {
+                            LEADING_RST_SENTINEL
+                        });
+                        cpos += 1;
+                        crst += 1;
+                    } else {
+                        let trailing_rst = crst as usize;
+                        if trailing_rst <= scan_rst.len() {
+                            scan_rst.truncate(scan_rst.len() - trailing_rst);
+                        } else {
+                            scan_rst.clear();
+                        }
+                        for (k, &pos) in scan_rst.iter().enumerate() {
+                            if pos == LEADING_RST_SENTINEL || (k > 0 && pos <= scan_rst[k - 1]) {
+                                rst_order_err = true;
+                            }
+                        }
+                        bufs.rstp
+                            .try_reserve(scan_rst.len())
+                            .map_err(|_| CodecError::OutOfMemory)?;
+                        bufs.rstp.extend_from_slice(&scan_rst);
+                        bufs.rstc = bufs.rstp.len();
+                        bufs.scnp
+                            .try_reserve(1)
+                            .map_err(|_| CodecError::OutOfMemory)?;
+                        bufs.scnp.push(huffw.len() as u32);
+
+                        if crst > 0 {
+                            bufs.has_rst_err = true;
+                        }
+                        if bufs.has_rst_err {
+                            let req = bufs.scnc + 1;
+                            if bufs.rst_err.len() < req {
+                                bufs.rst_err
+                                    .try_reserve(req - bufs.rst_err.len())
+                                    .map_err(|_| CodecError::OutOfMemory)?;
+                                bufs.rst_err.resize(req, 0);
+                            }
+                            let stored_crst = if crst > 255 {
+                                warnings.record(
+                                    stage,
+                                    format!("Severe false use of RST markers ({crst})"),
+                                );
+                                255u8
+                            } else {
+                                crst as u8
+                            };
+                            bufs.rst_err[bufs.scnc] = stored_crst;
+                        }
+                        bufs.scnc += 1;
+                        seg_first_two = [0xFF, next_b];
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        } else {
+            let Some(pair) = reader.read_exact_slice(2) else {
+                break;
+            };
+            seg_first_two = [pair[0], pair[1]];
+            if seg_first_two[0] != 0xFF {
+                let msg = format!("size mismatch in marker segment FF {:2X}", seg_type);
+                let mut recovered = false;
+                if seg_type == 0xFE {
+                    let Some(next_pair) = reader.read_exact_slice(2) else {
+                        break;
+                    };
+                    seg_first_two = [next_pair[0], next_pair[1]];
+                    if seg_first_two[0] == 0xFF {
+                        warnings.record(stage, msg.clone());
+                        recovered = true;
+                    }
+                }
+                if !recovered {
+                    return Err(CodecError::fatal(stage, msg));
+                }
+            }
+        }
+
+        seg_type = seg_first_two[1];
+
+        if seg_type == 0xD9 {
+            bufs.hdrdata = hdrw;
+            bufs.huffdata = huffw;
+            break;
+        }
+        if matches!(seg_type, 0xFF | 0x00 | 0x01) {
+            return Err(CodecError::fatal(
+                stage,
+                "unsupported fill byte or standalone marker in header",
+            ));
+        }
+
+        let Some(len_bytes) = reader.read_exact_slice(2) else {
+            break;
+        };
+        let len = 2usize + usize::from(b_short(len_bytes[0], len_bytes[1]));
+        if len < 4 {
+            break;
+        }
+        let Some(payload) = reader.read_exact_slice(len - 4) else {
+            break;
+        };
+
+        hdrw.try_reserve(len)
+            .map_err(|_| CodecError::OutOfMemory)?;
+        hdrw.extend_from_slice(&seg_first_two);
+        hdrw.extend_from_slice(len_bytes);
+        hdrw.extend_from_slice(payload);
+    }
+
+    if bufs.hdrdata.is_empty() || bufs.huffdata.is_empty() {
+        return Err(CodecError::fatal(
+            stage,
+            "unexpected end of data encountered",
+        ));
+    }
+
+    if rst_order_err {
+        warnings.record(stage, "false use of rst markers");
+    }
+
+    let rem = reader.remaining();
+    if !rem.is_empty() {
+        bufs.grbgdata
+            .try_reserve_exact(rem.len())
+            .map_err(|_| CodecError::OutOfMemory)?;
+        bufs.grbgdata.extend_from_slice(rem);
+    }
+
+    jpg_setup_imginfo(
+        &bufs.hdrdata,
+        bufs.huffdata.len(),
+        reader.total_len(),
+        geom,
+        scan,
+        coeffs,
+        settings,
+        warnings,
+        false,
+        stage,
+    )?;
+
+    Ok(())
+}
+
+pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecError> {
+    let stage = StageId::MergeJpeg;
+    let est = bufs.hdrdata.len() + bufs.huffdata.len() + bufs.grbgdata.len() + 64;
+    out.try_reserve(est).map_err(|_| CodecError::OutOfMemory)?;
+    out.extend_from_slice(&[0xFF, 0xD8]);
+
+    let mut hpos = 0usize;
+    let mut rpos = 0usize;
+    let mut scan = 1usize;
+
+    loop {
+        let tmp = hpos;
+        let mut seg_type = 0x00u8;
+        while seg_type != 0xDA && hpos < bufs.hdrdata.len() {
+            let (t, len) = read_header_segment(&bufs.hdrdata, hpos)
+                .map_err(|e| CodecError::fatal(stage, e.message().to_string()))?;
+            seg_type = t;
+            hpos += len;
+        }
+
+        out.try_reserve(hpos - tmp)
+            .map_err(|_| CodecError::OutOfMemory)?;
+        out.extend_from_slice(&bufs.hdrdata[tmp..hpos]);
+
+        if seg_type != 0xDA {
+            break;
+        }
+
+        let mut cpos = 0u32;
+
+        if bufs.scnp.is_empty()
+            || scan > bufs.scnc
+            || scan >= bufs.scnp.len()
+            || bufs.scnp[scan] < bufs.scnp[scan - 1]
+            || (bufs.scnp[scan] as usize) > bufs.huffdata.len()
+        {
+            return Err(CodecError::fatal(stage, "corrupted scan position data"));
+        }
+
+        while rpos < bufs.rstp.len()
+            && rpos < bufs.rstc
+            && bufs.rstp[rpos] == LEADING_RST_SENTINEL
+        {
+            let rst = (0xD0 + (cpos & 7)) as u8;
+            out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
+            out.extend_from_slice(&[0xFF, rst]);
+            rpos += 1;
+            cpos += 1;
+        }
+
+        let scan_start = bufs.scnp[scan - 1] as usize;
+        let scan_end = bufs.scnp[scan] as usize;
+        let mut ipos = scan_start;
+        while ipos < scan_end {
+            let next_rst_pos = if rpos < bufs.rstp.len() && rpos < bufs.rstc {
+                (bufs.rstp[rpos] as usize).min(scan_end)
+            } else {
+                scan_end
+            };
+
+            // Fast chunk scan through entropy slice until 0xFF or next RST boundary
+            while ipos < next_rst_pos {
+                let slice = &bufs.huffdata[ipos..next_rst_pos];
+                if let Some(ff_off) = slice.iter().position(|&b| b == 0xFF) {
+                    if ff_off > 0 {
+                        out.try_reserve(ff_off)
+                            .map_err(|_| CodecError::OutOfMemory)?;
+                        out.extend_from_slice(&slice[..ff_off]);
+                    }
+                    out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
+                    out.extend_from_slice(&[0xFF, 0x00]);
+                    ipos += ff_off + 1;
+                } else {
+                    out.try_reserve(slice.len())
+                        .map_err(|_| CodecError::OutOfMemory)?;
+                    out.extend_from_slice(slice);
+                    ipos = next_rst_pos;
+                }
+            }
+
+            if ipos == scan_end {
+                // Note: if an RST falls on scan_end - 1, next_rst_pos == scan_end - 1 handled below.
+                break;
+            }
+
+            // Emit byte at next_rst_pos and any RST markers attached to `ipos`.
+            let b = bufs.huffdata[ipos];
+            if b == 0xFF {
+                out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
+                out.extend_from_slice(&[0xFF, 0x00]);
+            } else {
+                out.try_reserve(1).map_err(|_| CodecError::OutOfMemory)?;
+                out.push(b);
+            }
+            while rpos < bufs.rstp.len() && rpos < bufs.rstc && ipos == (bufs.rstp[rpos] as usize)
+            {
+                let rst = (0xD0 + (cpos & 7)) as u8;
+                out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
+                out.extend_from_slice(&[0xFF, rst]);
+                rpos += 1;
+                cpos += 1;
+            }
+            ipos += 1;
+        }
+
+        if bufs.has_rst_err && (scan - 1) < bufs.rst_err.len() {
+            let rem_rst = usize::from(bufs.rst_err[scan - 1]);
+            if rem_rst > 0 {
+                out.try_reserve(rem_rst * 2)
+                    .map_err(|_| CodecError::OutOfMemory)?;
+                for _ in 0..rem_rst {
+                    let rst = (0xD0 + (cpos & 7)) as u8;
+                    out.extend_from_slice(&[0xFF, rst]);
+                    cpos += 1;
+                }
+            }
+        }
+
+        scan += 1;
+    }
+
+    out.try_reserve(2 + bufs.grbgdata.len())
+        .map_err(|_| CodecError::OutOfMemory)?;
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    if !bufs.grbgdata.is_empty() {
+        out.extend_from_slice(&bufs.grbgdata);
+    }
+
+    Ok(())
+}
+
+#[inline]
+fn checked_short(v: i32) -> Option<i16> {
+    i16::try_from(v).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_truncated_decode(
+    hdrdata: &[u8],
+    mut hpos: usize,
+    geom: &mut ImageGeometry,
+    scan: &mut ScanParams,
+    huff: &mut DecodeHuffTables,
+    prog_al: &mut [[i8; 64]; 4],
+    scnc: &mut usize,
+    warnings: &mut WarningState,
+) -> Result<(), CodecError> {
+    let stage = StageId::DecodeJpeg;
+    warnings.record(stage, "coded image data truncated / too short");
+    *scnc += 1;
+    while hpos < hdrdata.len() {
+        let (seg_type, len) = read_header_segment(hdrdata, hpos)
+            .map_err(|e| CodecError::fatal(stage, e.message().to_string()))?;
+        if matches!(seg_type, 0xC4 | 0xDA | 0xDD) {
+            jpg_parse_jfif(
+                geom,
+                scan,
+                Some(HuffBuildTarget::Decode(huff)),
+                warnings,
+                &hdrdata[hpos..hpos + len],
+                false,
+                stage,
+            )?;
+            if seg_type == 0xDA {
+                check_scan_huff_tables_for_scan(
+                    geom,
+                    scan,
+                    &huff.htset,
+                    *scnc,
+                    stage,
+                )?;
+                validate_scan_progression(geom, scan, prog_al, stage)?;
+                *scnc += 1;
+            }
+        }
+        hpos += len;
+    }
+    Ok(())
+}
+
+pub fn decode_jpeg(
+    bufs: &mut JpegBuffers,
+    geom: &mut ImageGeometry,
+    scan: &mut ScanParams,
+    coeffs: &mut CoeffStorage,
+    err_tol: ErrorTolerance,
+    warnings: &mut WarningState,
+) -> Result<(), CodecError> {
+    let stage = StageId::DecodeJpeg;
+    let mut huff = Box::new(DecodeHuffTables::default());
+    let mut prog_al = [[-1i8; 64]; 4];
+    let mut decoded_rstp = Vec::<u32>::new();
+    let mut huffr = BitReader::new(&bufs.huffdata);
+
+    bufs.scnc = 0;
+    scan.rsti = 0;
+
+    let max_peof: u64 = if matches!(err_tol, ErrorTolerance::Strict) {
+        0
+    } else {
+        65_536
+    };
+
+    let mut hpos = 0usize;
+    let mut block = [0i16; 64];
+
+    loop {
+        let mut seg_type = 0x00u8;
+        while seg_type != 0xDA && hpos < bufs.hdrdata.len() {
+            let (t, len) = read_header_segment(&bufs.hdrdata, hpos)
+                .map_err(|e| CodecError::fatal(stage, e.message().to_string()))?;
+            seg_type = t;
+            if matches!(seg_type, 0xC4 | 0xDA | 0xDD) {
+                jpg_parse_jfif(
+                    geom,
+                    scan,
+                    Some(HuffBuildTarget::Decode(&mut huff)),
+                    warnings,
+                    &bufs.hdrdata[hpos..hpos + len],
+                    false,
+                    stage,
+                )?;
+            }
+            hpos += len;
+        }
+
+        if seg_type != 0xDA {
+            break;
+        }
+
+        check_scan_huff_tables_for_scan(
+            geom,
+            scan,
+            &huff.htset,
+            bufs.scnc,
+            stage,
+        )?;
+        validate_scan_progression(geom, scan, &mut prog_al, stage)?;
+
+        let mut cmp = scan.cs_cmp[0];
+        let mut csc = 0usize;
+        let mut mcu = 0usize;
+        let mut sub = 0usize;
+        let mut dpos = 0usize;
+
+        let scan_start_byte = bufs.scnp.get(bufs.scnc).copied().unwrap_or(0);
+        let scan_rst_base = decoded_rstp.len();
+
+        loop {
+            let mut lastdc = [0i32; 4];
+            let mut sta = 0i32;
+            let mut eobrun = 0i32;
+            let mut peobrun = 0i32;
+            let mut rstw = scan.rsti;
+
+            if scan.cs_cmpc > 1 {
+                match geom.jpegtype {
+                    JpegType::Sequential => {
+                        while sta == 0 {
+                            let dci = geom.cmpnfo[cmp].huffdc;
+                            let aci = geom.cmpnfo[cmp].huffac;
+                            let eob = jpg_decode_block_seq(
+                                &mut huffr,
+                                &huff.trees[0][dci],
+                                &huff.trees[1][aci],
+                                &mut block,
+                            );
+                            if eob < 0 {
+                                sta = -1;
+                                break;
+                            }
+                            if eob > 1 && block[(eob - 1) as usize] == 0 {
+                                warnings.record(
+                                    stage,
+                                    "reconstruction of inefficient coding not supported",
+                                );
+                            }
+                            let Some(dc) = checked_short(i32::from(block[0]) + lastdc[cmp]) else {
+                                sta = -1;
+                                break;
+                            };
+                            block[0] = dc;
+                            lastdc[cmp] = i32::from(dc);
+                            for bpos in 0..(eob as usize) {
+                                coeffs.colldata[cmp][bpos][dpos] = block[bpos];
+                            }
+                            sta = jpg_next_mcupos(
+                                geom, scan, &mut mcu, &mut cmp, &mut csc, &mut sub, &mut dpos,
+                                &mut rstw,
+                            );
+                            if sta == 0 && huffr.peof() > max_peof {
+                                return finish_truncated_decode(
+                                    &bufs.hdrdata,
+                                    hpos,
+                                    geom,
+                                    scan,
+                                    &mut huff,
+                                    &mut prog_al,
+                                    &mut bufs.scnc,
+                                    warnings,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Progressive if scan.cs_sah == 0 => {
+                        while sta == 0 {
+                            let dci = geom.cmpnfo[cmp].huffdc;
+                            let Some(raw_dc) = jpg_decode_dc_prg_fs(&mut huffr, &huff.trees[0][dci])
+                            else {
+                                sta = -1;
+                                break;
+                            };
+                            let Some(dc_unscaled) = checked_short(i32::from(raw_dc) + lastdc[cmp])
+                            else {
+                                sta = -1;
+                                break;
+                            };
+                            let Some(dc_scaled) =
+                                checked_short(i32::from(dc_unscaled) * (1i32 << scan.cs_sal))
+                            else {
+                                sta = -1;
+                                break;
+                            };
+                            coeffs.colldata[cmp][0][dpos] = dc_scaled;
+                            lastdc[cmp] = i32::from(dc_unscaled);
+                            sta = jpg_next_mcupos(
+                                geom, scan, &mut mcu, &mut cmp, &mut csc, &mut sub, &mut dpos,
+                                &mut rstw,
+                            );
+                            if sta == 0 && huffr.peof() > max_peof {
+                                return finish_truncated_decode(
+                                    &bufs.hdrdata,
+                                    hpos,
+                                    geom,
+                                    scan,
+                                    &mut huff,
+                                    &mut prog_al,
+                                    &mut bufs.scnc,
+                                    warnings,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Progressive => {
+                        while sta == 0 {
+                            let bit = huffr.read(1) as i32;
+                            let cur = i32::from(coeffs.colldata[cmp][0][dpos]);
+                            let Some(updated) = checked_short(cur + bit * (1i32 << scan.cs_sal))
+                            else {
+                                sta = -1;
+                                break;
+                            };
+                            coeffs.colldata[cmp][0][dpos] = updated;
+                            sta = jpg_next_mcupos(
+                                geom, scan, &mut mcu, &mut cmp, &mut csc, &mut sub, &mut dpos,
+                                &mut rstw,
+                            );
+                            if sta == 0 && huffr.peof() > max_peof {
+                                return finish_truncated_decode(
+                                    &bufs.hdrdata,
+                                    hpos,
+                                    geom,
+                                    scan,
+                                    &mut huff,
+                                    &mut prog_al,
+                                    &mut bufs.scnc,
+                                    warnings,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Unknown => unreachable!(),
+                }
+            } else {
+                match geom.jpegtype {
+                    JpegType::Sequential => {
+                        let dci = geom.cmpnfo[cmp].huffdc;
+                        let aci = geom.cmpnfo[cmp].huffac;
+                        while sta == 0 {
+                            let eob = jpg_decode_block_seq(
+                                &mut huffr,
+                                &huff.trees[0][dci],
+                                &huff.trees[1][aci],
+                                &mut block,
+                            );
+                            if eob < 0 {
+                                sta = -1;
+                                break;
+                            }
+                            if eob > 1 && block[(eob - 1) as usize] == 0 {
+                                warnings.record(
+                                    stage,
+                                    "reconstruction of inefficient coding not supported",
+                                );
+                            }
+                            let Some(dc) = checked_short(i32::from(block[0]) + lastdc[cmp]) else {
+                                sta = -1;
+                                break;
+                            };
+                            block[0] = dc;
+                            lastdc[cmp] = i32::from(dc);
+                            for bpos in 0..(eob as usize) {
+                                coeffs.colldata[cmp][bpos][dpos] = block[bpos];
+                            }
+                            sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
+                            if sta == 0 && huffr.peof() > max_peof {
+                                return finish_truncated_decode(
+                                    &bufs.hdrdata,
+                                    hpos,
+                                    geom,
+                                    scan,
+                                    &mut huff,
+                                    &mut prog_al,
+                                    &mut bufs.scnc,
+                                    warnings,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Progressive if scan.cs_to == 0 && scan.cs_sah == 0 => {
+                        let dci = geom.cmpnfo[cmp].huffdc;
+                        while sta == 0 {
+                            let Some(raw_dc) = jpg_decode_dc_prg_fs(&mut huffr, &huff.trees[0][dci])
+                            else {
+                                sta = -1;
+                                break;
+                            };
+                            let Some(dc_unscaled) = checked_short(i32::from(raw_dc) + lastdc[cmp])
+                            else {
+                                sta = -1;
+                                break;
+                            };
+                            let Some(dc_scaled) =
+                                checked_short(i32::from(dc_unscaled) * (1i32 << scan.cs_sal))
+                            else {
+                                sta = -1;
+                                break;
+                            };
+                            coeffs.colldata[cmp][0][dpos] = dc_scaled;
+                            lastdc[cmp] = i32::from(dc_unscaled);
+                            sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
+                            if sta == 0 && huffr.peof() > max_peof {
+                                return finish_truncated_decode(
+                                    &bufs.hdrdata,
+                                    hpos,
+                                    geom,
+                                    scan,
+                                    &mut huff,
+                                    &mut prog_al,
+                                    &mut bufs.scnc,
+                                    warnings,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Progressive if scan.cs_to == 0 => {
+                        while sta == 0 {
+                            let bit = huffr.read(1) as i32;
+                            let cur = i32::from(coeffs.colldata[cmp][0][dpos]);
+                            let Some(updated) = checked_short(cur + bit * (1i32 << scan.cs_sal))
+                            else {
+                                sta = -1;
+                                break;
+                            };
+                            coeffs.colldata[cmp][0][dpos] = updated;
+                            sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
+                            if sta == 0 && huffr.peof() > max_peof {
+                                return finish_truncated_decode(
+                                    &bufs.hdrdata,
+                                    hpos,
+                                    geom,
+                                    scan,
+                                    &mut huff,
+                                    &mut prog_al,
+                                    &mut bufs.scnc,
+                                    warnings,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Progressive if scan.cs_sah == 0 => {
+                        let aci = geom.cmpnfo[cmp].huffac;
+                        let max_eob = i32::from(huff.max_eobrun[1][aci]);
+                        while sta == 0 {
+                            if eobrun == 0 {
+                                let eob = jpg_decode_ac_prg_fs(
+                                    &mut huffr,
+                                    &huff.trees[1][aci],
+                                    &mut block,
+                                    &mut eobrun,
+                                    scan.cs_from,
+                                    scan.cs_to,
+                                );
+                                if eob < 0 {
+                                    sta = -1;
+                                    break;
+                                }
+                                if (eob as usize) > scan.cs_from
+                                    && block[(eob - 1) as usize] == 0
+                                {
+                                    warnings.record(
+                                        stage,
+                                        "reconstruction of inefficient coding not supported",
+                                    );
+                                }
+                                if eobrun > 0 {
+                                    if (eob as usize) == scan.cs_from
+                                        && peobrun > 0
+                                        && peobrun < max_eob
+                                    {
+                                        warnings.record(
+                                            stage,
+                                            "reconstruction of inefficient coding not supported",
+                                        );
+                                    }
+                                    peobrun = eobrun;
+                                    eobrun -= 1;
+                                } else {
+                                    peobrun = 0;
+                                }
+                                for bpos in scan.cs_from..(eob as usize) {
+                                    let Some(scaled) = checked_short(
+                                        i32::from(block[bpos]) * (1i32 << scan.cs_sal),
+                                    ) else {
+                                        sta = -1;
+                                        break;
+                                    };
+                                    coeffs.colldata[cmp][bpos][dpos] = scaled;
+                                }
+                                if sta == -1 {
+                                    break;
+                                }
+                            } else {
+                                eobrun -= 1;
+                            }
+
+                            sta = jpg_skip_eobrun(geom, scan, cmp, &mut dpos, &mut rstw, &mut eobrun);
+                            if sta == 0 {
+                                sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
+                            }
+                            if sta == 0 && huffr.peof() > max_peof {
+                                return finish_truncated_decode(
+                                    &bufs.hdrdata,
+                                    hpos,
+                                    geom,
+                                    scan,
+                                    &mut huff,
+                                    &mut prog_al,
+                                    &mut bufs.scnc,
+                                    warnings,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Progressive => {
+                        let aci = geom.cmpnfo[cmp].huffac;
+                        let max_eob = i32::from(huff.max_eobrun[1][aci]);
+                        while sta == 0 {
+                            for bpos in scan.cs_from..=scan.cs_to {
+                                block[bpos] = coeffs.colldata[cmp][bpos][dpos];
+                            }
+                            let eob = if eobrun == 0 {
+                                let mut trailing_zrl = false;
+                                let e = jpg_decode_ac_prg_sa(
+                                    &mut huffr,
+                                    &huff.trees[1][aci],
+                                    &mut block,
+                                    &mut eobrun,
+                                    scan.cs_from,
+                                    scan.cs_to,
+                                    &mut trailing_zrl,
+                                );
+                                if e < 0 {
+                                    sta = -1;
+                                    break;
+                                }
+                                if trailing_zrl {
+                                    warnings.record(
+                                        stage,
+                                        "reconstruction of inefficient coding not supported",
+                                    );
+                                }
+                                if eobrun > 0 {
+                                    if (e as usize) == scan.cs_from
+                                        && peobrun > 0
+                                        && peobrun < max_eob
+                                    {
+                                        warnings.record(
+                                            stage,
+                                            "reconstruction of inefficient coding not supported",
+                                        );
+                                    }
+                                    peobrun = eobrun;
+                                    eobrun -= 1;
+                                } else {
+                                    peobrun = 0;
+                                }
+                                e
+                            } else {
+                                jpg_decode_eobrun_sa(
+                                    &mut huffr,
+                                    &mut block,
+                                    scan.cs_from,
+                                    scan.cs_to,
+                                );
+                                eobrun -= 1;
+                                0
+                            };
+
+                            for bpos in scan.cs_from..=scan.cs_to {
+                                let cur = i32::from(coeffs.colldata[cmp][bpos][dpos]);
+                                let delta = i32::from(block[bpos]) * (1i32 << scan.cs_sal);
+                                let Some(updated) = checked_short(cur + delta) else {
+                                    sta = -1;
+                                    break;
+                                };
+                                coeffs.colldata[cmp][bpos][dpos] = updated;
+                            }
+                            if sta == -1 {
+                                break;
+                            }
+
+                            sta = if eob < 0 {
+                                -1
+                            } else {
+                                jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw)
+                            };
+                            if sta != 0 && eobrun > 0 {
+                                sta = -1;
+                                break;
+                            }
+                            if sta == 0 && huffr.peof() > max_peof {
+                                return finish_truncated_decode(
+                                    &bufs.hdrdata,
+                                    hpos,
+                                    geom,
+                                    scan,
+                                    &mut huff,
+                                    &mut prog_al,
+                                    &mut bufs.scnc,
+                                    warnings,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Unknown => unreachable!(),
+                }
+            }
+
+            if huffr.getbitp() != 8 && !huffr.eof() {
+                let p = huffr.unpad(0);
+                if p == 2 || (bufs.padbit != -1 && i32::from(bufs.padbit) != p) {
+                    warnings.record(stage, "inconsistent use of padbits");
+                    bufs.padbit = 1;
+                } else {
+                    bufs.padbit = p as i8;
+                }
+            }
+
+            if sta == -1 {
+                let unit = if scan.cs_cmpc > 1 { mcu } else { dpos };
+                return Err(CodecError::fatal(
+                    stage,
+                    format!("decode error in scan{} / mcu{unit}", bufs.scnc),
+                ));
+            } else if sta == 1 {
+                if scan.rsti > 0 {
+                    let pos = huffr.getpos();
+                    if pos <= (scan_start_byte as usize) {
+                        warnings.record(stage, "false use of rst markers");
+                    } else {
+                        let rbyte = (pos - 1) as u32;
+                        if decoded_rstp.len() > scan_rst_base
+                            && *decoded_rstp.last().unwrap() >= rbyte
+                        {
+                            warnings.record(stage, "false use of rst markers");
+                        }
+                        decoded_rstp
+                            .try_reserve(1)
+                            .map_err(|_| CodecError::OutOfMemory)?;
+                        decoded_rstp.push(rbyte);
+                    }
+                }
+            } else if sta == 2 {
+                let next_scn = bufs.scnc + 1;
+                if next_scn >= bufs.scnp.len() || huffr.getpos() != (bufs.scnp[next_scn] as usize)
+                {
+                    warnings.record(stage, "scan data boundary mismatch");
+                    if next_scn < bufs.scnp.len() {
+                        huffr.setpos(bufs.scnp[next_scn] as isize, 8);
+                    }
+                }
+                bufs.scnc += 1;
+                break;
+            }
+        }
+    }
+
+    if decoded_rstp != bufs.rstp {
+        warnings.record(stage, "false use of rst markers");
+    }
+    if huffr.peof() > 0 {
+        warnings.record(stage, "coded image data truncated / too short");
+    }
+    if !huffr.eof() {
+        warnings.record(stage, "surplus data found after coded image data");
+    }
+
+    Ok(())
+}
+
+pub fn recode_jpeg(
+    bufs: &mut JpegBuffers,
+    geom: &mut ImageGeometry,
+    scan: &mut ScanParams,
+    coeffs: &CoeffStorage,
+    warnings: &mut WarningState,
+) -> Result<(), CodecError> {
+    let stage = StageId::RecodeJpeg;
+    let mut huff = Box::new(EncodeHuffTables::default());
+    let mut prog_al = [[-1i8; 64]; 4];
+
+    let effective_padbit: u8 = if bufs.padbit == 0 { 0 } else { 1 };
+    let mut huffw = BitWriter::new(effective_padbit, MAX_HUFF_BYTES);
+    let init_cap = geom.mcuc.max(1).saturating_mul(32).min(16 << 20);
+    if !huffw.try_reserve(init_cap) {
+        return Err(CodecError::OutOfMemory);
+    }
+    let mut storw = Vec::<u8>::new();
+
+    bufs.scnc = 0;
+    bufs.rstc = 0;
+    scan.rsti = 0;
+    bufs.scnp.clear();
+    bufs.rstp.clear();
+
+    let mut hpos = 0usize;
+    let mut block = [0i16; 64];
+
+    loop {
+        let mut seg_type = 0x00u8;
+        while seg_type != 0xDA && hpos < bufs.hdrdata.len() {
+            let (t, len) = read_header_segment(&bufs.hdrdata, hpos)
+                .map_err(|e| CodecError::fatal(stage, e.message().to_string()))?;
+            seg_type = t;
+            if matches!(seg_type, 0xC4 | 0xDA | 0xDD) {
+                jpg_parse_jfif(
+                    geom,
+                    scan,
+                    Some(HuffBuildTarget::Encode(&mut huff)),
+                    warnings,
+                    &bufs.hdrdata[hpos..hpos + len],
+                    true,
+                    stage,
+                )?;
+            }
+            hpos += len;
+        }
+
+        if seg_type != 0xDA {
+            break;
+        }
+
+        check_scan_huff_tables_for_scan(
+            geom,
+            scan,
+            &huff.htset,
+            bufs.scnc,
+            stage,
+        )?;
+        validate_scan_progression(geom, scan, &mut prog_al, stage)?;
+
+        let req_scnp = bufs.scnc + 2;
+        if bufs.scnp.len() < req_scnp {
+            bufs.scnp
+                .try_reserve(req_scnp - bufs.scnp.len())
+                .map_err(|_| CodecError::OutOfMemory)?;
+            bufs.scnp.resize(req_scnp, 0);
+        }
+
+        let scan_units = if scan.cs_cmpc > 1 {
+            geom.mcuc
+        } else {
+            geom.cmpnfo[scan.cs_cmp[0]].bc
+        };
+        if let Some(rst_cnt) = scan_units.checked_div(scan.rsti) {
+            let _ = bufs.rstp.try_reserve(rst_cnt + 1);
+        }
+
+        let mut cmp = scan.cs_cmp[0];
+        let mut csc = 0usize;
+        let mut mcu = 0usize;
+        let mut sub = 0usize;
+        let mut dpos = 0usize;
+
+        bufs.scnp[bufs.scnc] = huffw.num_bytes_written() as u32;
+
+        loop {
+            let mut lastdc = [0i32; 4];
+            let mut sta = 0i32;
+            let mut eobrun = 0i32;
+            let mut rstw = scan.rsti;
+
+            if scan.cs_cmpc > 1 {
+                match geom.jpegtype {
+                    JpegType::Sequential => {
+                        while sta == 0 {
+                            for bpos in 0..64 {
+                                block[bpos] = coeffs.colldata[cmp][bpos][dpos];
+                            }
+                            let cur_dc = i32::from(block[0]);
+                            let dc_diff = cur_dc - lastdc[cmp];
+                            lastdc[cmp] = cur_dc;
+                            let dci = geom.cmpnfo[cmp].huffdc;
+                            let aci = geom.cmpnfo[cmp].huffac;
+                            let eob = jpg_encode_block_seq(
+                                &mut huffw,
+                                &huff.codes[0][dci],
+                                &huff.codes[1][aci],
+                                dc_diff,
+                                &block,
+                            );
+                            if eob < 0 {
+                                sta = -1;
+                            } else {
+                                sta = jpg_next_mcupos(
+                                    geom, scan, &mut mcu, &mut cmp, &mut csc, &mut sub, &mut dpos,
+                                    &mut rstw,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Progressive if scan.cs_sah == 0 => {
+                        while sta == 0 {
+                            let tmp = i32::from(coeffs.colldata[cmp][0][dpos]) >> scan.cs_sal;
+                            let dc_diff = tmp - lastdc[cmp];
+                            lastdc[cmp] = tmp;
+                            let dci = geom.cmpnfo[cmp].huffdc;
+                            if !jpg_encode_dc_prg_fs(&mut huffw, &huff.codes[0][dci], dc_diff) {
+                                sta = -1;
+                            } else {
+                                sta = jpg_next_mcupos(
+                                    geom, scan, &mut mcu, &mut cmp, &mut csc, &mut sub, &mut dpos,
+                                    &mut rstw,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Progressive => {
+                        while sta == 0 {
+                            let bit = bit_n_i16(coeffs.colldata[cmp][0][dpos], u32::from(scan.cs_sal));
+                            if !huffw.write_u16(u16::from(bit), 1) {
+                                sta = -1;
+                            } else {
+                                sta = jpg_next_mcupos(
+                                    geom, scan, &mut mcu, &mut cmp, &mut csc, &mut sub, &mut dpos,
+                                    &mut rstw,
+                                );
+                            }
+                        }
+                    }
+                    JpegType::Unknown => unreachable!(),
+                }
+            } else {
+                match geom.jpegtype {
+                    JpegType::Sequential => {
+                        let dci = geom.cmpnfo[cmp].huffdc;
+                        let aci = geom.cmpnfo[cmp].huffac;
+                        while sta == 0 {
+                            for bpos in 0..64 {
+                                block[bpos] = coeffs.colldata[cmp][bpos][dpos];
+                            }
+                            let cur_dc = i32::from(block[0]);
+                            let dc_diff = cur_dc - lastdc[cmp];
+                            lastdc[cmp] = cur_dc;
+                            let eob = jpg_encode_block_seq(
+                                &mut huffw,
+                                &huff.codes[0][dci],
+                                &huff.codes[1][aci],
+                                dc_diff,
+                                &block,
+                            );
+                            if eob < 0 {
+                                sta = -1;
+                            } else {
+                                sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
+                            }
+                        }
+                    }
+                    JpegType::Progressive if scan.cs_to == 0 && scan.cs_sah == 0 => {
+                        let dci = geom.cmpnfo[cmp].huffdc;
+                        while sta == 0 {
+                            let tmp = i32::from(coeffs.colldata[cmp][0][dpos]) >> scan.cs_sal;
+                            let dc_diff = tmp - lastdc[cmp];
+                            lastdc[cmp] = tmp;
+                            if !jpg_encode_dc_prg_fs(&mut huffw, &huff.codes[0][dci], dc_diff) {
+                                sta = -1;
+                            } else {
+                                sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
+                            }
+                        }
+                    }
+                    JpegType::Progressive if scan.cs_to == 0 => {
+                        while sta == 0 {
+                            let bit = bit_n_i16(coeffs.colldata[cmp][0][dpos], u32::from(scan.cs_sal));
+                            if !huffw.write_u16(u16::from(bit), 1) {
+                                sta = -1;
+                            } else {
+                                sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
+                            }
+                        }
+                    }
+                    JpegType::Progressive if scan.cs_sah == 0 => {
+                        let aci = geom.cmpnfo[cmp].huffac;
+                        while sta == 0 {
+                            for bpos in scan.cs_from..=scan.cs_to {
+                                block[bpos] = fdiv2(
+                                    i32::from(coeffs.colldata[cmp][bpos][dpos]),
+                                    u32::from(scan.cs_sal),
+                                ) as i16;
+                            }
+                            let eob = jpg_encode_ac_prg_fs(
+                                &mut huffw,
+                                &huff.codes[1][aci],
+                                &block,
+                                &mut eobrun,
+                                scan.cs_from,
+                                scan.cs_to,
+                            );
+                            if eob < 0 {
+                                sta = -1;
+                            } else {
+                                sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
+                            }
+                        }
+                        if sta != -1
+                            && !jpg_encode_eobrun(&mut huffw, &huff.codes[1][aci], &mut eobrun, true)
+                        {
+                            sta = -1;
+                        }
+                    }
+                    JpegType::Progressive => {
+                        let aci = geom.cmpnfo[cmp].huffac;
+                        while sta == 0 {
+                            for bpos in scan.cs_from..=scan.cs_to {
+                                block[bpos] = fdiv2(
+                                    i32::from(coeffs.colldata[cmp][bpos][dpos]),
+                                    u32::from(scan.cs_sal),
+                                ) as i16;
+                            }
+                            let eob = jpg_encode_ac_prg_sa(
+                                &mut huffw,
+                                &mut storw,
+                                &huff.codes[1][aci],
+                                &block,
+                                &mut eobrun,
+                                scan.cs_from,
+                                scan.cs_to,
+                            );
+                            if eob < 0 {
+                                sta = -1;
+                            } else {
+                                sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
+                            }
+                        }
+                        if sta != -1
+                            && (!jpg_encode_eobrun(
+                                &mut huffw,
+                                &huff.codes[1][aci],
+                                &mut eobrun,
+                                storw.is_empty(),
+                            ) || !jpg_encode_crbits(&mut huffw, &mut storw))
+                        {
+                            sta = -1;
+                        }
+                    }
+                    JpegType::Unknown => unreachable!(),
+                }
+            }
+
+            if !huffw.pad() || huffw.overflowed() || huffw.num_bytes_written() > MAX_HUFF_BYTES {
+                return Err(CodecError::fatal(
+                    stage,
+                    "coded image data exceeds maximum supported size",
+                ));
+            }
+
+            if sta == -1 {
+                let unit = if scan.cs_cmpc > 1 { mcu } else { dpos };
+                return Err(CodecError::fatal(
+                    stage,
+                    format!("encode error in scan{} / mcu{unit}", bufs.scnc),
+                ));
+            } else if sta == 2 {
+                bufs.scnc += 1;
+                break;
+            } else if sta == 1 && scan.rsti > 0 {
+                if huffw.num_bytes_written() == 0 {
+                    return Err(CodecError::fatal(stage, "invalid restart marker position"));
+                }
+                if bufs.rstc == i32::MAX as usize {
+                    return Err(CodecError::fatal(stage, "too many restart markers"));
+                }
+                bufs.rstp
+                    .try_reserve(1)
+                    .map_err(|_| CodecError::OutOfMemory)?;
+                bufs.rstp.push((huffw.num_bytes_written() - 1) as u32);
+                bufs.rstc += 1;
+            }
+        }
+    }
+
+    let huffdata = huffw.into_bytes().ok_or_else(|| {
+        CodecError::fatal(stage, "coded image data exceeds maximum supported size")
+    })?;
+    let hufs = huffdata.len() as u32;
+    bufs.huffdata = huffdata;
+    if !bufs.scnp.is_empty() {
+        bufs.scnp[bufs.scnc] = hufs;
+    }
+    // Note: C++ line 1496 (`ctx.rstp[ctx.rstc] = hufs`) was an OOB write past `rstp.size()`,
+    // masked by `reserve(+1)` and ignored by `merge_jpeg`; intentionally omitted here.
+
+    Ok(())
+}

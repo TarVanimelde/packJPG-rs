@@ -1,0 +1,9 @@
+target/
+fuzz/target/
+dist/
+tmp/
+corpus_out/
+fuzz/artifacts/
+fuzz/corpus/
+**/*.profraw
+**/*.profdata
