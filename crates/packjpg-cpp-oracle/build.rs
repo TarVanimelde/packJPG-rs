@@ -54,6 +54,11 @@ fn main() {
     } else {
         build.flag_if_supported("-Wall");
         build.flag_if_supported("-fno-fast-math");
+        // Upstream C++ v2.5n writes `ctx.rstp[ctx.rstc] = hufs` at jpeg_codec.cpp:1496
+        // into reserved capacity slack (`reserve(... + 1)`), which trips GCC 15+
+        // libstdc++ `_GLIBCXX_ASSERTIONS` in unoptimized (`-O0`) builds.
+        build.flag_if_supported("-U_GLIBCXX_ASSERTIONS");
+        build.define("_GLIBCXX_NO_ASSERTIONS", None);
     }
 
     build.compile("packjpg_cpp_oracle");
