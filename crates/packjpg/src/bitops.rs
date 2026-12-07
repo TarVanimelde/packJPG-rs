@@ -412,6 +412,40 @@ impl BitWriter {
     }
 
     #[inline(always)]
+    pub fn write_u32(&mut self, val: u32, num_bits: u32) -> bool {
+        if num_bits == 0 {
+            return true;
+        }
+        debug_assert!(num_bits <= 32);
+        let v = if num_bits >= 32 {
+            u64::from(val)
+        } else {
+            u64::from(val) & ((1u64 << num_bits) - 1)
+        };
+
+        let used = u32::from(self.bits_used);
+        if used + num_bits < 64 {
+            self.bit_buf = (self.bit_buf << num_bits) | v;
+            self.bits_used = (used + num_bits) as u8;
+            return true;
+        }
+
+        let hi = 64 - used;
+        let rem = used + num_bits - 64;
+        let word = (self.bit_buf << hi) | (v >> rem);
+        if !self.push_u64(word) {
+            return false;
+        }
+        self.bit_buf = if rem == 0 {
+            0
+        } else {
+            v & ((1u64 << rem) - 1)
+        };
+        self.bits_used = rem as u8;
+        true
+    }
+
+    #[inline(always)]
     pub fn write_bit(&mut self, bit: u8) -> bool {
         let b = u64::from(bit & 1);
         let used = u32::from(self.bits_used);
@@ -682,5 +716,22 @@ mod tests {
             want17 = (want17 << 1) | u32::from(bit);
         }
         assert_eq!(got17, want17);
+
+        // Test BitWriter::write_u32 across 1..=28 bit widths and 64-bit refills
+        let mut bw32 = BitWriter::new(1, 256);
+        let samples = [(0x5u32, 3u32), (0x123456u32, 24u32), (0xABC_DEF0u32, 28u32), (0x7u32, 4u32), (0xDEAD_BEEFu32, 32u32), (0u32, 0u32), (1u32, 1u32)];
+        for &(val, bits) in &samples {
+            assert!(bw32.write_u32(val, bits));
+        }
+        assert!(bw32.pad());
+        let bytes32 = bw32.into_bytes().unwrap();
+        let mut br32 = BitReader::new(&bytes32);
+        for &(val, bits) in &samples {
+            if bits == 0 {
+                continue;
+            }
+            let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+            assert_eq!(br32.read(bits as i32), val & mask);
+        }
     }
 }

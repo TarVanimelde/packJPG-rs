@@ -411,7 +411,7 @@ impl ArithmeticEncoder {
         self.encode_unchecked(s.low_count, s.high_count, s.scale)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn encode_unchecked(
         &mut self,
         low_count: u32,
@@ -643,6 +643,20 @@ impl<'a> ArithmeticDecoder<'a> {
         if ccode_local < clow_local || ccode_local > chigh_local {
             return Err(AriError::Corrupted);
         }
+        self.normalize(clow_local, chigh_local, ccode_local)
+    }
+
+    #[inline(always)]
+    pub(crate) fn finish_decode_offsets_unchecked(
+        &mut self,
+        lo_off: u32,
+        hi_off: u32,
+    ) -> Result<(), AriError> {
+        let clow_base = self.clow;
+        let clow_local = clow_base + lo_off;
+        let chigh_local = clow_base + hi_off - 1;
+        let ccode_local = self.ccode;
+        debug_assert!(ccode_local >= clow_local && ccode_local <= chigh_local);
         self.normalize(clow_local, chigh_local, ccode_local)
     }
 
@@ -1300,6 +1314,23 @@ impl ModelS {
         self.update_model(c)
     }
 
+    #[inline(always)]
+    fn update_hit_node(&mut self, node_idx: usize, off: usize, sym: usize) {
+        let c_slot = &mut self.counts_pool[off + sym];
+        let updated = *c_slot + 1;
+        *c_slot = updated;
+        let n = &mut self.nodes[node_idx];
+        n.total_count += 1;
+        if updated > n.max_count {
+            n.max_count = updated;
+        }
+        if updated == self.max_count {
+            self.rescale_node(node_idx);
+        }
+        self.sb_mask = 0;
+        self.sb0_count = self.max_symbol;
+    }
+
     #[inline]
     pub fn encode(&mut self, enc: &mut ArithmeticEncoder, c: i32) -> Result<(), AriError> {
         if !self.use_bitmask {
@@ -1325,13 +1356,18 @@ impl ModelS {
                 let esc_prob = Self::calc_esc_prob(self.sb0_count, added, node.max_count);
                 let c_cnt = u32::from(counts[cu]);
                 let (curr_total, before) = if active_mask == node_nz {
-                    let mut before = 0u32;
-                    let mut m = active_mask & ((1u64 << cu) - 1);
-                    while m != 0 {
-                        let i = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        before += u32::from(counts[i]);
-                    }
+                    let before = if cu == 0 {
+                        0
+                    } else {
+                        let mut b = 0u32;
+                        let mut m = active_mask & ((1u64 << cu) - 1);
+                        while m != 0 {
+                            let i = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            b += u32::from(counts[i]);
+                        }
+                        b
+                    };
                     (node.total_count, before)
                 } else {
                     let mut total = 0u32;
@@ -1351,6 +1387,10 @@ impl ModelS {
                 let high_count = curr_total - before;
                 let low_count = high_count - c_cnt;
                 enc.encode_unchecked(low_count, high_count, curr_total + esc_prob)?;
+                if self.current_order == self.max_order && node_idx != 0 {
+                    self.update_hit_node(node_idx, off, cu);
+                    return Ok(());
+                }
                 break;
             }
             if self.current_order == 0 {
@@ -1472,7 +1512,7 @@ impl ModelS {
             let (cstep, diff) = dec.prepare_step(scale)?;
             let total_off = cstep * curr_total;
             if diff >= total_off {
-                dec.finish_decode_offsets(total_off, cstep * scale)?;
+                dec.finish_decode_offsets_unchecked(total_off, cstep * scale)?;
                 if self.current_order == 0 {
                     return Err(AriError::Corrupted);
                 }
@@ -1480,21 +1520,42 @@ impl ModelS {
                 self.sb0_count -= added;
                 self.current_order -= 1;
             } else {
-                let mut hi_off = total_off;
+                let mut hi = total_off;
                 let mut m = active_mask;
-                let mut sym = 0u16;
+                if (m & 1) != 0 {
+                    let lo0 = hi - cstep * u32::from(counts[0]);
+                    if diff >= lo0 {
+                        dec.finish_decode_offsets_unchecked(lo0, hi)?;
+                        if self.current_order == self.max_order && node_idx != 0 {
+                            self.update_hit_node(node_idx, off, 0);
+                            return Ok(0);
+                        }
+                        break 0;
+                    }
+                    hi = lo0;
+                    m &= !1;
+                }
+                let mut sym_u = 0usize;
+                let mut lo_off = 0u32;
+                let mut hi_off = hi;
                 while m != 0 {
                     let i = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    let lo_off = hi_off - cstep * u32::from(counts[i]);
-                    if diff >= lo_off {
-                        dec.finish_decode_offsets(lo_off, hi_off)?;
-                        sym = i as u16;
+                    let lo = hi - cstep * u32::from(counts[i]);
+                    if diff >= lo {
+                        sym_u = i;
+                        lo_off = lo;
+                        hi_off = hi;
                         break;
                     }
-                    hi_off = lo_off;
+                    hi = lo;
                 }
-                break sym;
+                dec.finish_decode_offsets_unchecked(lo_off, hi_off)?;
+                if self.current_order == self.max_order && node_idx != 0 {
+                    self.update_hit_node(node_idx, off, sym_u);
+                    return Ok(sym_u as u16);
+                }
+                break sym_u as u16;
             }
         };
         self.update_model(i32::from(decoded))?;
@@ -1634,7 +1695,6 @@ impl<const N: usize> FlatModelB1<N> {
 
 pub struct FlatModelB2 {
     nodes: Vec<FlatBNode>,
-    dim0: usize,
     max_count: u16,
 }
 
@@ -1651,7 +1711,6 @@ impl FlatModelB2 {
         nodes.resize(total, FlatBNode::INIT);
         Ok(Self {
             nodes,
-            dim0,
             max_count: c_lim as u16,
         })
     }
@@ -1664,11 +1723,13 @@ impl FlatModelB2 {
         c1: i32,
         bit: u8,
     ) -> Result<(), AriError> {
-        if c0 < 0 || c1 < 0 || (c0 as usize) >= self.dim0 || (c1 as usize) >= 16 {
+        if c0 < 0 || c1 < 0 || (c1 as usize) >= 16 {
             return Err(AriError::Corrupted);
         }
         let idx = ((c0 as usize) << 4) | (c1 as usize);
-        let node = &mut self.nodes[idx];
+        let Some(node) = self.nodes.get_mut(idx) else {
+            return Err(AriError::Corrupted);
+        };
         enc.encode_binary(u32::from(node.counts0), node.scale(), bit)?;
         node.update_and_rescale(bit, self.max_count);
         Ok(())
@@ -1681,11 +1742,13 @@ impl FlatModelB2 {
         c0: i32,
         c1: i32,
     ) -> Result<u8, AriError> {
-        if c0 < 0 || c1 < 0 || (c0 as usize) >= self.dim0 || (c1 as usize) >= 16 {
+        if c0 < 0 || c1 < 0 || (c1 as usize) >= 16 {
             return Err(AriError::Corrupted);
         }
         let idx = ((c0 as usize) << 4) | (c1 as usize);
-        let node = &mut self.nodes[idx];
+        let Some(node) = self.nodes.get_mut(idx) else {
+            return Err(AriError::Corrupted);
+        };
         let bit = dec.decode_binary(u32::from(node.counts0), node.scale())?;
         node.update_and_rescale(bit, self.max_count);
         Ok(bit)

@@ -384,6 +384,7 @@ fn jpg_decode_block_seq(
     actree: &HuffTree,
     block: &mut [i16; 64],
 ) -> i32 {
+    *block = [0i16; 64];
     let mut eob = 64i32;
 
     let hc = jpg_next_huffcode(huffr, dctree);
@@ -408,7 +409,6 @@ fn jpg_decode_block_seq(
             if z + bpos >= 64 {
                 return -1;
             }
-            block[bpos..bpos + z].fill(0);
             bpos += z;
             block[bpos] = devli(s, n);
             bpos += 1;
@@ -432,13 +432,16 @@ fn jpg_encode_block_seq(
     block: &[i16; 64],
 ) -> i32 {
     let s = jpg_vli_bitlen(dc_diff) as u32;
-    if s > 12 || dctbl.clen[s as usize] == 0 {
+    if s > 12 {
+        return -1;
+    }
+    let dclen = u32::from(dctbl.clen[s as usize]);
+    if dclen == 0 {
         return -1;
     }
     let n = envli(s, dc_diff) as u16;
-    if !huffw.write_u16(dctbl.cval[s as usize], usize::from(dctbl.clen[s as usize]))
-        || !huffw.write_u16(n, s as usize)
-    {
+    let combined_dc = (u32::from(dctbl.cval[s as usize]) << s) | u32::from(n);
+    if !huffw.write_u32(combined_dc, dclen + s) {
         return -1;
     }
 
@@ -459,10 +462,12 @@ fn jpg_encode_block_seq(
             }
             let n = envli(s, i32::from(val)) as u16;
             let hc = (z << 4) + (s as usize);
-            if actbl.clen[hc] == 0
-                || !huffw.write_u16(actbl.cval[hc], usize::from(actbl.clen[hc]))
-                || !huffw.write_u16(n, s as usize)
-            {
+            let aclen = u32::from(actbl.clen[hc]);
+            if aclen == 0 {
+                return -1;
+            }
+            let combined_ac = (u32::from(actbl.cval[hc]) << s) | u32::from(n);
+            if !huffw.write_u32(combined_ac, aclen + s) {
                 return -1;
             }
             z = 0;
@@ -494,12 +499,16 @@ fn jpg_decode_dc_prg_fs(huffr: &mut BitReader<'_>, dctree: &HuffTree) -> Option<
 #[inline]
 fn jpg_encode_dc_prg_fs(huffw: &mut BitWriter, dctbl: &HuffCodes, dc_diff: i32) -> bool {
     let s = jpg_vli_bitlen(dc_diff) as u32;
-    if s > 12 || dctbl.clen[s as usize] == 0 {
+    if s > 12 {
+        return false;
+    }
+    let dclen = u32::from(dctbl.clen[s as usize]);
+    if dclen == 0 {
         return false;
     }
     let n = envli(s, dc_diff) as u16;
-    huffw.write_u16(dctbl.cval[s as usize], usize::from(dctbl.clen[s as usize]))
-        && huffw.write_u16(n, s as usize)
+    let combined = (u32::from(dctbl.cval[s as usize]) << s) | u32::from(n);
+    huffw.write_u32(combined, dclen + s)
 }
 
 #[inline]
@@ -530,7 +539,9 @@ fn jpg_decode_ac_prg_fs(
                 return -1;
             }
             let n = huffr.read(r as i32);
-            block[bpos..bpos + z].fill(0);
+            for slot in &mut block[bpos..bpos + z] {
+                *slot = 0;
+            }
             bpos += z;
             block[bpos] = devli(r, n);
             bpos += 1;
@@ -574,10 +585,12 @@ fn jpg_encode_ac_prg_fs(
             }
             let n = envli(s, i32::from(val)) as u16;
             let hc = (z << 4) + (s as usize);
-            if actbl.clen[hc] == 0
-                || !huffw.write_u16(actbl.cval[hc], usize::from(actbl.clen[hc]))
-                || !huffw.write_u16(n, s as usize)
-            {
+            let aclen = u32::from(actbl.clen[hc]);
+            if aclen == 0 {
+                return -1;
+            }
+            let combined = (u32::from(actbl.cval[hc]) << s) | u32::from(n);
+            if !huffw.write_u32(combined, aclen + s) {
                 return -1;
             }
             z = 0;

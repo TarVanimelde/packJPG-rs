@@ -110,27 +110,27 @@ node benches/bench_wasm.mjs
 
 | Case | Input (B) | PJG (B) | Rust Compress | C++ Compress | C Ratio | Rust Decompress | C++ Decompress | D Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `thumb_64x64_base` | 1,276 | 1,096 | 0.83 ms | 1.16 ms | 0.72× | 0.80 ms | 1.11 ms | 0.72× |
-| `web_1024x768_base` | 210,165 | 155,711 | 77.26 ms | 113.33 ms | 0.68× | 76.95 ms | 119.99 ms | 0.64× |
-| `prog_1280x960_420` | 304,993 | 241,664 | 134.23 ms | 198.47 ms | 0.68× | 140.23 ms | 217.37 ms | 0.65× |
-| `photo_2048x1536_444` | 2,143,101 | 1,681,269 | 877.87 ms | 1,240.31 ms | 0.71× | 862.58 ms | 1,337.01 ms | 0.65× |
+| `thumb_64x64_base` | 1,276 | 1,096 | 0.77 ms | 1.06 ms | 0.73× | 0.77 ms | 1.04 ms | 0.74× |
+| `web_1024x768_base` | 210,165 | 155,711 | 70.61 ms | 114.81 ms | 0.62× | 69.94 ms | 118.35 ms | 0.59× |
+| `prog_1280x960_420` | 304,993 | 241,664 | 125.11 ms | 190.47 ms | 0.66× | 126.60 ms | 211.70 ms | 0.60× |
+| `photo_2048x1536_444` | 2,143,101 | 1,681,269 | 787.90 ms | 1,262.71 ms | 0.62× | 777.55 ms | 1,347.17 ms | 0.58× |
 
-Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **Rust 29,404 KiB (28.71 MiB)** vs. **C++ 35,148 KiB (34.32 MiB)**.
+Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **Rust 29,400 KiB (28.71 MiB)** vs. **C++ 35,204 KiB (34.38 MiB)**.
 
 ### WebAssembly Artifacts & Runtime Benchmarks (Rust `wasm-bindgen` vs. Emscripten)
 
 | Implementation | `packjpg.wasm` (raw / gz / br) | `packjpg.js` (raw / gz / br) | Total Brotli |
 | --- | --- | --- | ---: |
-| Rust `wasm-bindgen` (`+simd128`) | 232,003 / 80,875 / 64,449 B | 8,017 / 2,015 / 1,800 B | 66,249 B |
+| Rust `wasm-bindgen` (`+simd128`) | 228,452 / 80,158 / 63,962 B | 8,017 / 2,015 / 1,800 B | 65,762 B |
 | Emscripten C++ (`-O3 -flto`) | 183,442 / 56,391 / 45,059 B | 8,959 / 3,238 / 2,924 B | 47,983 B |
 
 | Case | Rust C (ms) | Em C (ms) | Rust D (ms) | Em D (ms) | Rust Peak Heap | Em Peak Heap |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `thumb_64x64_base` | 1.07 | 1.97 | 1.05 | 2.03 | 1.19 MiB | 16.00 MiB |
-| `web_1024x768_base` | 95.74 | 139.90 | 93.18 | 143.87 | 4.75 MiB | 16.00 MiB |
-| `prog_1280x960_420` | 169.43 | 232.62 | 174.17 | 255.99 | 6.44 MiB | 16.00 MiB |
-| `photo_2048x1536_444` | 1,053.36 | 1,529.73 | 1,027.40 | 1,585.31 | 32.31 MiB | 40.00 MiB |
-| `synthetic_4096x2560` | 52.68 | 65.59 | 69.77 | 103.02 | 27.25 MiB | 27.75 MiB |
+| `thumb_64x64_base` | 1.09 | 1.47 | 1.03 | 1.36 | 1.19 MiB | 16.00 MiB |
+| `web_1024x768_base` | 87.25 | 137.08 | 82.03 | 149.58 | 4.75 MiB | 16.00 MiB |
+| `prog_1280x960_420` | 161.21 | 235.20 | 159.51 | 255.26 | 6.44 MiB | 16.00 MiB |
+| `photo_2048x1536_444` | 954.60 | 1,522.48 | 917.55 | 1,651.71 | 32.31 MiB | 40.00 MiB |
+| `synthetic_4096x2560` | 49.49 | 65.02 | 62.57 | 103.40 | 27.25 MiB | 27.75 MiB |
 
 ---
 
