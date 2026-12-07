@@ -28,4 +28,4 @@ const out = pjg.convert(bytes);
 
 ## License
 
-`MIT` — `packJPG` compression algorithm by Matthias Stirner / HTW Aalen University. See `LICENSE`.
+`LGPL-3.0-or-later` — `packJPG` compression algorithm by Matthias Stirner / HTW Aalen University. See `LICENSE` and `COPYING`.

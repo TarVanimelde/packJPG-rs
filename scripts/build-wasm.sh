@@ -81,6 +81,7 @@ cp \
   "${REPO_ROOT}/crates/packjpg-wasm/npm/packjpg-sdk.d.ts" \
   "${REPO_ROOT}/crates/packjpg-wasm/npm/README.md" \
   "${REPO_ROOT}/LICENSE" \
+  "${REPO_ROOT}/COPYING" \
   "${OUT_DIR}/"
 
 rm -f "${RAW_WASM}"

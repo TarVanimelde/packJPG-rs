@@ -2,7 +2,7 @@
 name = "packjpg"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "LGPL-3.0-or-later"
 description = "Pure-Rust port of packJPG lossless JPEG recompression"
 repository = "https://github.com/TarVanimelde/packJPG-rs"
 documentation = "https://docs.rs/packjpg"

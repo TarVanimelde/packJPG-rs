@@ -2,7 +2,7 @@
 name = "packjpg-cli"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "LGPL-3.0-or-later"
 description = "Command-line lossless JPEG/PJG compressor powered by pure-Rust packjpg"
 repository = "https://github.com/TarVanimelde/packJPG-rs"
 readme = "../../README.md"

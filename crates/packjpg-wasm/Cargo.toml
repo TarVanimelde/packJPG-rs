@@ -2,7 +2,7 @@
 name = "packjpg-wasm"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "LGPL-3.0-or-later"
 description = "WebAssembly (wasm-bindgen) bindings for packjpg"
 repository = "https://github.com/TarVanimelde/packJPG-rs"
 readme = "npm/README.md"
