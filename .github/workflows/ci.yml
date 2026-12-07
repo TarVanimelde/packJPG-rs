@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   rust-check:
-    name: Rust Tests, Clippy & Safety Gate
+    name: Rust Tests, Clippy, Docs & Safety Gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,31 +22,45 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Verify #![forbid(unsafe_code)], zero unsafe, and zero runtime deps
+      - name: Verify #![forbid(unsafe_code)], zero unsafe, and dependency policy
         run: |
           set -euo pipefail
           head -n 1 crates/packjpg/src/lib.rs | grep -qxF '#![forbid(unsafe_code)]'
-          if grep -rnE '\bunsafe\b' crates/packjpg/src/; then
-            echo "Unexpected unsafe keyword in crates/packjpg/src/" >&2
+          head -n 1 crates/packjpg-cli/src/main.rs | grep -qxF '#![forbid(unsafe_code)]'
+          if grep -rnE '\bunsafe\b' crates/packjpg/src/ crates/packjpg-cli/src/; then
+            echo "Unexpected unsafe keyword in crates/packjpg or crates/packjpg-cli" >&2
             exit 1
           fi
           python3 - <<'PY'
           import tomllib
           with open("crates/packjpg/Cargo.toml", "rb") as f:
-              cargo = tomllib.load(f)
-          deps = cargo.get("dependencies", {})
+              core = tomllib.load(f)
+          deps = core.get("dependencies", {})
           assert not deps, f"Unexpected runtime dependencies in crates/packjpg: {deps}"
-          print("Verified zero runtime dependencies in crates/packjpg/Cargo.toml")
+
+          with open("crates/packjpg-cli/Cargo.toml", "rb") as f:
+              cli = tomllib.load(f)
+          cli_deps = list(cli.get("dependencies", {}).keys())
+          assert cli_deps == ["packjpg"], f"Unexpected dependencies in crates/packjpg-cli: {cli_deps}"
+          print("Verified zero runtime dependencies in packjpg and packjpg-only dep in packjpg-cli")
           PY
+
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace --exclude packjpg-cpp-oracle
 
       - name: Clippy
         run: cargo clippy --workspace --exclude packjpg-cpp-oracle --all-targets -- -D warnings
 
-      - name: Test (debug)
+      - name: Test (debug, includes doctests and CLI integration tests)
         run: cargo test --workspace --exclude packjpg-cpp-oracle
 
       - name: Test (release)
         run: cargo test --workspace --exclude packjpg-cpp-oracle --release
+
+      - name: Package dry-run check (crates/packjpg)
+        run: cargo package -p packjpg --locked --no-verify
 
   cpp-oracle:
     name: C++ v2.5n Differential Parity & Fuzz Smoke
@@ -161,6 +175,39 @@ jobs:
               i += size
           print("Verified no custom(name) section in packjpg.wasm")
           PY
+
+      - name: Verify npm package dry-run and Node.js SDK round-trip
+        run: |
+          set -euo pipefail
+          npm pack ./target/wasm-pkg --dry-run
+          node --input-type=module - <<'JS'
+          import assert from 'node:assert/strict';
+          import initPackJPG from './target/wasm-pkg/packjpg-sdk.mjs';
+
+          const pjg = await initPackJPG();
+          assert.equal(pjg.version(), 'packJPG v2.5n');
+
+          const jpg = new Uint8Array([
+            0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00,
+            ...new Array(64).fill(16),
+            0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+            0xff, 0xc4, 0x00, 0x1f, 0x00,
+            0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+            0xff, 0xc4, 0x00, 0x14, 0x10,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+            0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+            0x1f, 0xff, 0xd9,
+          ]);
+
+          assert.equal(pjg.probeFormat(jpg), 'jpg');
+          const compressed = pjg.compress(jpg);
+          assert.equal(pjg.probeFormat(compressed), 'pjg');
+          const restored = pjg.decompress(compressed);
+          assert.equal(Buffer.compare(Buffer.from(restored), Buffer.from(jpg)), 0);
+          console.log('Node.js SDK smoke round-trip PASSED');
+          JS
 
       - name: Run packjpg-wasm-demo verification suite against fresh WASM build
         run: |

@@ -185,6 +185,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "packjpg-cli"
+version = "0.1.0"
+dependencies = [
+ "packjpg",
+]
+
+[[package]]
 name = "packjpg-cpp-oracle"
 version = "0.1.0"
 dependencies = [

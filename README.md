@@ -9,11 +9,34 @@ Pure-Rust port of [**packJPG**](https://github.com/TarVanimelde/packJPG) (v2.5n)
 ## Workspace Layout
 
 - `crates/packjpg` — Pure-Rust `#![forbid(unsafe_code)]`, zero-dependency core library (`compress`, `decompress`, `convert`, `convert_with_details`, `probe_format`).
-- `crates/packjpg-wasm` — `wasm-bindgen` bindings (`+simd128`) exporting `version`, `probe_format`, `convert`, `compress`, and `decompress`.
+- `crates/packjpg-cli` — Pure-Rust (`#![forbid(unsafe_code)]`) drop-in `packjpg` CLI binary with atomic temp-file writes, `-ver` round-trip checking, `-d` metadata discard, `-p` permissive mode, `-r`/`-out` directory processing, and `-j` multi-threaded batching.
+- `crates/packjpg-wasm` — `wasm-bindgen` bindings (`+simd128`) exporting `version`, `probe_format`, `convert`, `compress`, and `decompress`, plus an npm package template (`npm/`).
 - `crates/packjpg-cpp-oracle` — Opt-in C++ reference oracle crate (active only when `PACKJPG_CPP_DIR=/path/to/packJPG` is set) for differential verification, mutation fuzz smoke testing, and side-by-side native benchmarks.
 - `fuzz/` — Standalone `cargo-fuzz` (`libfuzzer-sys`) targets (`roundtrip` porting all 5 upstream fuzz oracles, plus `diff_cpp` under `--features cpp-oracle`).
-- `scripts/` — Corpus generation (`gen_equiv_corpus.py`) and WASM build (`build-wasm.sh`).
+- `scripts/` — Corpus generation (`gen_equiv_corpus.py`) and WASM/npm build (`build-wasm.sh`).
 - `benches/` — Benchmark corpus generator (`gen_corpus.py`), WASM differential equivalency check (`verify_wasm_equiv.mjs`), and WASM size/speed/peak-memory suite (`bench_wasm.mjs`).
+
+---
+
+## Native CLI (`packjpg`)
+
+Build or install the pure-Rust CLI binary (`crates/packjpg-cli`):
+
+```bash
+cargo build --release -p packjpg-cli
+# binary at target/release/packjpg
+```
+
+Usage:
+
+```bash
+packjpg photo.jpg                   # compresses photo.jpg -> photo.pjg
+packjpg photo.pjg                   # restores bit-identical photo.jpg
+packjpg -ver -o photo.jpg           # verify bit-exact round-trip before writing
+packjpg -d -out archive -r -j photos/  # recursive parallel batch with metadata discard
+```
+
+Supported flags: `-h`/`--help`, `-V`/`--version`, `-d`/`--discard-meta`, `-p`/`--permissive`, `-ver`/`--verify`, `-o`/`--overwrite`, `-out <dir>`, `-r`/`--recursive`, `-j`/`-j<N>`/`--jobs <N>`, `-v0`/`-v1`/`-v2`, `-q`/`--quiet`, `-np`, and `--`.
 
 ---
 
@@ -42,7 +65,7 @@ assert_eq!(auto_out, jpg_bytes);
 
 ---
 
-## Testing & Verification
+## Testing, Docs & Release Automation
 
 ### Standalone Pure-Rust Suite (no C++ required)
 
@@ -50,10 +73,12 @@ assert_eq!(auto_out, jpg_bytes);
 cargo test --workspace --exclude packjpg-cpp-oracle
 cargo test --workspace --exclude packjpg-cpp-oracle --release
 cargo clippy --workspace --exclude packjpg-cpp-oracle --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --exclude packjpg-cpp-oracle
 ```
 
 Includes:
-- Unit suites covering `math`, `bitops`, and `aricoder` (31-bit range coder, `ModelS`, `ModelB`, implicit EOF zero-tail cap).
+- Unit suites covering `math`, `bitops`, `aricoder` (31-bit range coder, `ModelS`, `ModelB`, implicit EOF zero-tail cap), and `packjpg-cli` argument/extension handling.
+- CLI integration suite (`crates/packjpg-cli/tests/cli_integration.rs`) covering `--help`/`--version`, JPG⇄PJG round-trips, overwrite protection, `-ver`, `-d`, `-r`/`-out`/`-j` parallel directory processing, and temp-file cleanup on errors.
 - `golden_corpus`: All 10 fixtures from upstream `golden_corpus.json` (exact PJG SHA-256 parity, byte-identical JPEG round-trip, `discard_meta` SHA-256 & trailing byte preservation).
 - `golden_extended`: 12 additional SHA-256 parity axes generated against C++ v2.5n (CMYK 4:2:0, 2-comp asymmetric, SOF1 16-bit DQT `Pq=1`, non-interleaved SOF0, `padbit=0`, progressive `DRI` `RST0..RST7` wrap, `DRI=0` scan reset + mid-file DHT redefinition, `crst=255` trailing RSTs, `4x1` / `1x4` subsampling, odd `15x17` dims, and >64 KiB multi-chunk APP2 ICC + APP14 + Exif).
 - `malformed_regressions`: All 29 Stage `[5/8]` negative/padbit regressions + empty/short/unknown inputs.
@@ -77,22 +102,25 @@ PACKJPG_CPP_DIR=/path/to/packJPG cargo run -p packjpg-cpp-oracle --example diff_
 
 ---
 
-## WebAssembly (`wasm-bindgen`) & Browser Demo
+## WebAssembly (`wasm-bindgen`), npm Package & Releases
 
-Prerequisites: `rustup target add wasm32-unknown-unknown`, `wasm-bindgen-cli` (`0.2.130`), and optional `wasm-opt`.
+Prerequisites: `rustup target add wasm32-unknown-unknown`, `wasm-bindgen-cli` (`0.2.130`), and Binaryen `wasm-opt` (e.g., `version_134.a`).
 
 ```bash
 bash scripts/build-wasm.sh
 ```
 
-Produces `target/wasm-pkg/packjpg.js` and `target/wasm-pkg/packjpg.wasm` (`+simd128`), consumed by the standalone browser demo (`packjpg-wasm-demo`) via `packjpg-sdk.mjs`.
+Produces a self-contained npm package directory in `target/wasm-pkg/` (`packjpg.js`, `packjpg.wasm` with `+simd128` + `wasm-opt -Os`, `packjpg-sdk.mjs`, `packjpg-sdk.d.ts`, `package.json`, `README.md`, `LICENSE`, and `COPYING`), consumed by [tarvanimelde.github.io/packjpg-wasm-demo](https://tarvanimelde.github.io/packjpg-wasm-demo/).
 
 ```bash
-# Differential WASM equivalency & benchmarks (Rust wasm-bindgen vs Emscripten baseline)
+# Differential WASM equivalency, npm tarball check & benchmarks
 python3 benches/gen_corpus.py
 node benches/verify_wasm_equiv.mjs
 node benches/bench_wasm.mjs
+npm pack ./target/wasm-pkg --dry-run
 ```
+
+Pushing a `v*` tag triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml) to build and publish `packjpg` CLI archives (Linux x86_64, macOS arm64, Windows x86_64), the `packjpg-wasm` tarball, and `SHA256SUMS.txt`.
 
 ---
 

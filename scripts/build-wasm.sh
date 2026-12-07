@@ -75,5 +75,14 @@ updated = text.replace("packjpg_bg.wasm", "packjpg.wasm")
 js_path.write_text(updated, encoding="utf-8")
 PY
 
+cp \
+  "${REPO_ROOT}/crates/packjpg-wasm/npm/package.json" \
+  "${REPO_ROOT}/crates/packjpg-wasm/npm/packjpg-sdk.mjs" \
+  "${REPO_ROOT}/crates/packjpg-wasm/npm/packjpg-sdk.d.ts" \
+  "${REPO_ROOT}/crates/packjpg-wasm/npm/README.md" \
+  "${REPO_ROOT}/LICENSE" \
+  "${REPO_ROOT}/COPYING" \
+  "${OUT_DIR}/"
+
 rm -f "${RAW_WASM}"
 echo "WASM artifacts ready in ${OUT_DIR}: packjpg.js ($(wc -c < "${OUT_DIR}/packjpg.js") B), packjpg.wasm ($(wc -c < "${FINAL_WASM}") B)"

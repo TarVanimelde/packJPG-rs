@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-cli:
+    name: Build CLI (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: packjpg-linux-x86_64.tar.gz
+            bin_name: packjpg
+            archive_kind: tar
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: packjpg-macos-arm64.tar.gz
+            bin_name: packjpg
+            archive_kind: tar
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: packjpg-windows-x86_64.zip
+            bin_name: packjpg.exe
+            archive_kind: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and test packjpg-cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p packjpg-cli --locked --target ${{ matrix.target }}
+          cargo test --release -p packjpg-cli --locked
+          "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" --version
+
+      - name: Package ${{ matrix.asset }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist stage
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "stage/${{ matrix.bin_name }}"
+          cp LICENSE COPYING README.md stage/
+          if [[ "${{ matrix.archive_kind }}" == "tar" ]]; then
+            tar -C stage -czf "dist/${{ matrix.asset }}" .
+          else
+            python -c "import pathlib, zipfile; z = zipfile.ZipFile('dist/${{ matrix.asset }}', 'w', zipfile.ZIP_DEFLATED); [z.write(p, p.name) for p in sorted(pathlib.Path('stage').iterdir())]; z.close()"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-cli-${{ matrix.target }}
+          path: dist/${{ matrix.asset }}
+
+  build-wasm:
+    name: Build npm WASM Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pinned wasm-bindgen-cli 0.2.130 and Binaryen version_134.a
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/binaryen" /tmp/wb
+
+          curl -fsSL -o /tmp/wb/wb.tar.gz \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL -o /tmp/wb/wb.sha256 \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz.sha256sum"
+          test "$(awk '{print $1}' /tmp/wb/wb.sha256)" = "$(sha256sum /tmp/wb/wb.tar.gz | awk '{print $1}')"
+          tar -xzf /tmp/wb/wb.tar.gz -C /tmp/wb
+          install -m 0755 /tmp/wb/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen "$HOME/.local/bin/wasm-bindgen"
+
+          curl -fsSL -o "$HOME/.local/binaryen/bin.tar.gz" \
+            "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz"
+          curl -fsSL -o "$HOME/.local/binaryen/bin.sha256" \
+            "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz.sha256"
+          test "$(awk '{print $1}' "$HOME/.local/binaryen/bin.sha256")" = "$(sha256sum "$HOME/.local/binaryen/bin.tar.gz" | awk '{print $1}')"
+          tar -xzf "$HOME/.local/binaryen/bin.tar.gz" -C "$HOME/.local/binaryen"
+          ln -sf "$HOME/.local/binaryen/binaryen-version_134.a/bin/wasm-opt" "$HOME/.local/bin/wasm-opt"
+
+          rm -rf /tmp/wb "$HOME/.local/binaryen/bin.tar.gz" "$HOME/.local/binaryen/bin.sha256"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build and package target/wasm-pkg
+        run: |
+          set -euo pipefail
+          bash scripts/build-wasm.sh
+          npm pack ./target/wasm-pkg --dry-run
+          mkdir -p dist
+          tar -C target/wasm-pkg -czf dist/packjpg-wasm.tar.gz .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-wasm
+          path: dist/packjpg-wasm.tar.gz
+
+  release:
+    name: Bundle Checksums & Release
+    needs: [build-cli, build-wasm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'dist-*'
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum \
+            packjpg-linux-x86_64.tar.gz \
+            packjpg-macos-arm64.tar.gz \
+            packjpg-windows-x86_64.zip \
+            packjpg-wasm.tar.gz | tee SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packjpg-rs-release-bundle
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/packjpg-linux-x86_64.tar.gz
+            release-assets/packjpg-macos-arm64.tar.gz
+            release-assets/packjpg-windows-x86_64.zip
+            release-assets/packjpg-wasm.tar.gz
+            release-assets/SHA256SUMS.txt

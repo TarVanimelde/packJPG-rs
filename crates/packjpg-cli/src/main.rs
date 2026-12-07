@@ -1,0 +1,649 @@
+#![forbid(unsafe_code)]
+
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use packjpg::{convert_with_details, probe_format, CodecOptions, ErrorTolerance, Format};
+
+const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliConfig {
+    discard_meta: bool,
+    error_tolerance: ErrorTolerance,
+    verify: bool,
+    overwrite: bool,
+    recursive: bool,
+    out_dir: Option<PathBuf>,
+    jobs: usize,
+    verbosity: u8,
+    inputs: Vec<PathBuf>,
+}
+
+impl Default for CliConfig {
+    fn default() -> Self {
+        Self {
+            discard_meta: false,
+            error_tolerance: ErrorTolerance::Strict,
+            verify: false,
+            overwrite: false,
+            recursive: false,
+            out_dir: None,
+            jobs: 1,
+            verbosity: 1,
+            inputs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParseOutcome {
+    Help,
+    Version,
+    Run(Box<CliConfig>),
+}
+
+#[derive(Debug)]
+struct WorkItem {
+    input: PathBuf,
+    rel_path: PathBuf,
+}
+
+fn auto_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn parse_jobs_value(raw: &str) -> Result<usize, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid thread count '{raw}'"));
+    }
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("thread count out of range: '{raw}'"))?;
+    Ok(if val == 0 { auto_parallelism() } else { val })
+}
+
+fn parse_args<I, S>(args: I) -> Result<ParseOutcome, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let raw_args: Vec<String> = args
+        .into_iter()
+        .map(|s| {
+            s.as_ref()
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "non-UTF-8 command-line argument".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+
+    let mut cfg = CliConfig::default();
+    let mut after_sep = false;
+    let mut i = 0usize;
+
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if after_sep || !arg.starts_with('-') || arg == "-" {
+            if arg.is_empty() {
+                return Err("empty input path".to_string());
+            }
+            cfg.inputs.push(PathBuf::from(arg));
+            i += 1;
+            continue;
+        }
+
+        match arg.as_str() {
+            "--" => {
+                after_sep = true;
+            }
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "-V" | "--version" => return Ok(ParseOutcome::Version),
+            "-d" | "--discard-meta" => cfg.discard_meta = true,
+            "-p" | "--permissive" => cfg.error_tolerance = ErrorTolerance::Permissive,
+            "-ver" | "--verify" => cfg.verify = true,
+            "-o" | "--overwrite" => cfg.overwrite = true,
+            "-r" | "--recursive" => cfg.recursive = true,
+            "-np" => {}
+            "-q" | "--quiet" => cfg.verbosity = 0,
+            "-v0" => cfg.verbosity = 0,
+            "-v1" => cfg.verbosity = 1,
+            "-v2" => cfg.verbosity = 2,
+            "-out" | "--out" => {
+                i += 1;
+                let dir = raw_args
+                    .get(i)
+                    .ok_or_else(|| format!("missing output directory after {arg}"))?;
+                if dir.is_empty() {
+                    return Err(format!("output directory after {arg} must not be empty"));
+                }
+                cfg.out_dir = Some(PathBuf::from(dir));
+            }
+            "--jobs" => {
+                i += 1;
+                let val = raw_args
+                    .get(i)
+                    .ok_or_else(|| "missing thread count after --jobs".to_string())?;
+                cfg.jobs = parse_jobs_value(val)?;
+            }
+            "-j" => {
+                if let Some(next) = raw_args.get(i + 1) {
+                    if !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()) {
+                        cfg.jobs = parse_jobs_value(next)?;
+                        i += 1;
+                    } else {
+                        cfg.jobs = auto_parallelism();
+                    }
+                } else {
+                    cfg.jobs = auto_parallelism();
+                }
+            }
+            _ => {
+                if let Some(dir) = arg.strip_prefix("-out=") {
+                    if dir.is_empty() {
+                        return Err("output directory in -out=... must not be empty".to_string());
+                    }
+                    cfg.out_dir = Some(PathBuf::from(dir));
+                } else if let Some(dir) = arg.strip_prefix("--out=") {
+                    if dir.is_empty() {
+                        return Err("output directory in --out=... must not be empty".to_string());
+                    }
+                    cfg.out_dir = Some(PathBuf::from(dir));
+                } else if let Some(val) = arg.strip_prefix("--jobs=") {
+                    cfg.jobs = parse_jobs_value(val)?;
+                } else if let Some(val) = arg.strip_prefix("-j") {
+                    cfg.jobs = parse_jobs_value(val)?;
+                } else {
+                    return Err(format!("unknown option '{arg}' (try --help)"));
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    if cfg.inputs.is_empty() {
+        return Err("no input files specified (try --help)".to_string());
+    }
+
+    Ok(ParseOutcome::Run(Box::new(cfg)))
+}
+
+fn help_text(program: &str) -> String {
+    format!(
+        "{ver} (packjpg-rs {PKG_VERSION})\n\
+Lossless JPEG <-> PJG recompression (100% bit-identical to C++ packJPG v2.5n)\n\n\
+Usage: {program} [OPTIONS] <FILES_OR_DIRS...>\n\n\
+Options:\n\
+  -h, --help            Show this help message\n\
+  -V, --version         Print version information\n\
+  -d, --discard-meta    Discard non-essential JPEG metadata\n\
+  -p, --permissive      Proceed on warnings (err_tol = 2)\n\
+  -ver, --verify        Verify round-trip bit-exactness before committing output\n\
+  -o, --overwrite       Overwrite existing output files\n\
+  -out, --out <dir>     Write output files into <dir> (also -out=<dir>, --out=<dir>)\n\
+  -r, --recursive       Recursively process directories (.jpg/.jpeg/.pjg)\n\
+  -j, -j<N>, --jobs <N> Parallel worker threads (0 or bare -j = auto, default: 1)\n\
+  -v0, -v1, -v2         Verbosity level (default: 1)\n\
+  -q, --quiet           Suppress progress output (same as -v0)\n\
+  -np                   Compatibility no-op\n\
+  --                    Treat remaining arguments as paths\n",
+        ver = packjpg::VERSION,
+    )
+}
+
+fn has_supported_image_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("pjg")
+}
+
+fn walk_dir_sorted(base: &Path, dir: &Path, out: &mut Vec<WorkItem>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "failed reading entry in '{}': {e}",
+                dir.display()
+            )
+        })?;
+        children.push(entry.path());
+    }
+    children.sort();
+
+    for path in children {
+        let meta = fs::metadata(&path)
+            .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+        if meta.is_dir() {
+            walk_dir_sorted(base, &path, out)?;
+        } else if meta.is_file() && has_supported_image_ext(&path) {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()))
+                .to_path_buf();
+            out.push(WorkItem {
+                input: path,
+                rel_path: rel,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn collect_work_items(inputs: &[PathBuf], recursive: bool) -> Result<Vec<WorkItem>, String> {
+    let mut items = Vec::new();
+    for path in inputs {
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
+        if meta.is_dir() {
+            if !recursive {
+                return Err(format!(
+                    "'{}' is a directory (pass -r/--recursive to process directories)",
+                    path.display()
+                ));
+            }
+            walk_dir_sorted(path, path, &mut items)?;
+        } else {
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| format!("invalid file path '{}'", path.display()))?;
+            items.push(WorkItem {
+                input: path.clone(),
+                rel_path: PathBuf::from(file_name),
+            });
+        }
+    }
+    Ok(items)
+}
+
+fn replace_or_append_ext(path: &Path, target_format: Format) -> PathBuf {
+    let target_ext = match target_format {
+        Format::Jpg => "pjg",
+        Format::Pjg => "jpg",
+        Format::Unknown => return path.to_path_buf(),
+    };
+
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let replace = match target_format {
+        Format::Jpg => ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"),
+        Format::Pjg => ext.eq_ignore_ascii_case("pjg"),
+        Format::Unknown => false,
+    };
+
+    if replace {
+        path.with_extension(target_ext)
+    } else {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".");
+        os.push(target_ext);
+        PathBuf::from(os)
+    }
+}
+
+fn resolve_output_path(item: &WorkItem, out_dir: Option<&Path>, src_format: Format) -> PathBuf {
+    match out_dir {
+        Some(dir) => dir.join(replace_or_append_ext(&item.rel_path, src_format)),
+        None => replace_or_append_ext(&item.input, src_format),
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_sibling_temp(target: &Path) -> io::Result<(PathBuf, File)> {
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("packjpg_out");
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.packjpg.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary output file",
+    ))
+}
+
+fn write_output_atomic(target: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
+    if !overwrite && fs::symlink_metadata(target).is_ok() {
+        return Err(format!(
+            "output '{}' already exists (pass -o to overwrite)",
+            target.display()
+        ));
+    }
+
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create output directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let (tmp_path, mut file) = create_sibling_temp(target)
+        .map_err(|e| format!("failed to create temp file for '{}': {e}", target.display()))?;
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        if !overwrite && fs::symlink_metadata(target).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "output '{}' appeared concurrently (pass -o to overwrite)",
+                    target.display()
+                ),
+            ));
+        }
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed writing '{}': {e}", target.display()));
+    }
+
+    Ok(())
+}
+
+fn process_item(item: &WorkItem, cfg: &CliConfig, io_lock: &Mutex<()>) -> Result<(), String> {
+    let t0 = Instant::now();
+    let input_bytes = fs::read(&item.input)
+        .map_err(|e| format!("failed to read '{}': {e}", item.input.display()))?;
+
+    let src_format = probe_format(&input_bytes);
+    if src_format == Format::Unknown {
+        return Err(format!(
+            "'{}': filetype of input stream is unknown",
+            item.input.display()
+        ));
+    }
+
+    let out_path = resolve_output_path(item, cfg.out_dir.as_deref(), src_format);
+    if same_path(&item.input, &out_path) {
+        return Err(format!(
+            "refusing to overwrite input path '{}'",
+            item.input.display()
+        ));
+    }
+
+    if !cfg.overwrite && fs::symlink_metadata(&out_path).is_ok() {
+        return Err(format!(
+            "output '{}' already exists (pass -o to overwrite)",
+            out_path.display()
+        ));
+    }
+
+    let opts = CodecOptions {
+        discard_meta: cfg.discard_meta,
+        error_tolerance: cfg.error_tolerance,
+        custom_settings: None,
+    };
+
+    let details = convert_with_details(&input_bytes, &opts)
+        .map_err(|e| format!("'{}': {e}", item.input.display()))?;
+
+    if cfg.verify {
+        let ver_opts = CodecOptions {
+            discard_meta: false,
+            error_tolerance: cfg.error_tolerance,
+            custom_settings: None,
+        };
+        let roundtrip = convert_with_details(&details.output, &ver_opts).map_err(|e| {
+            format!(
+                "'{}': verification round-trip failed: {e}",
+                item.input.display()
+            )
+        })?;
+        if roundtrip.output != input_bytes {
+            return Err(format!(
+                "'{}': verification failed (round-trip byte mismatch)",
+                item.input.display()
+            ));
+        }
+    }
+
+    write_output_atomic(&out_path, &details.output, cfg.overwrite)?;
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if cfg.verbosity >= 1 {
+        let _guard = io_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let pct = if !input_bytes.is_empty() {
+            (details.output.len() as f64 / input_bytes.len() as f64) * 100.0
+        } else {
+            100.0
+        };
+        if let Some(warn) = &details.warning {
+            eprintln!("warning: '{}': {warn}", item.input.display());
+        }
+        if cfg.verbosity >= 2 {
+            println!(
+                "{} -> {} ({} B -> {} B, {pct:.2}%, {elapsed_ms:.2} ms){}",
+                item.input.display(),
+                out_path.display(),
+                input_bytes.len(),
+                details.output.len(),
+                if cfg.verify { " [verified]" } else { "" }
+            );
+        } else {
+            println!(
+                "{} -> {} ({} B -> {} B, {pct:.2}%)",
+                item.input.display(),
+                out_path.display(),
+                input_bytes.len(),
+                details.output.len()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn run_cli<I, S>(program: &str, args: I) -> ExitCode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let cfg = match parse_args(args) {
+        Ok(ParseOutcome::Help) => {
+            print!("{}", help_text(program));
+            return ExitCode::SUCCESS;
+        }
+        Ok(ParseOutcome::Version) => {
+            println!("{} (packjpg-rs {PKG_VERSION})", packjpg::VERSION);
+            return ExitCode::SUCCESS;
+        }
+        Ok(ParseOutcome::Run(cfg)) => cfg,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let items = match collect_work_items(&cfg.inputs, cfg.recursive) {
+        Ok(items) => items,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if items.is_empty() {
+        eprintln!("error: no supported image files found");
+        return ExitCode::from(1);
+    }
+
+    let io_lock = Mutex::new(());
+    let next_idx = AtomicUsize::new(0);
+    let err_count = AtomicUsize::new(0);
+    let worker_count = cfg.jobs.max(1).min(items.len());
+
+    if worker_count <= 1 {
+        for item in &items {
+            if let Err(msg) = process_item(item, &cfg, &io_lock) {
+                err_count.fetch_add(1, Ordering::Relaxed);
+                let _guard = io_lock.lock().unwrap_or_else(|p| p.into_inner());
+                eprintln!("error: {msg}");
+            }
+        }
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(idx) else {
+                        break;
+                    };
+                    if let Err(msg) = process_item(item, &cfg, &io_lock) {
+                        err_count.fetch_add(1, Ordering::Relaxed);
+                        let _guard = io_lock.lock().unwrap_or_else(|p| p.into_inner());
+                        eprintln!("error: {msg}");
+                    }
+                });
+            }
+        });
+    }
+
+    if err_count.load(Ordering::Relaxed) > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn main() -> ExitCode {
+    let mut raw = std::env::args_os();
+    let program = raw
+        .next()
+        .and_then(|s| s.into_string().ok())
+        .unwrap_or_else(|| "packjpg".to_string());
+    let prog_name = Path::new(&program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("packjpg");
+    run_cli(prog_name, raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_compat_and_modern_flags() {
+        let out = parse_args(["-d", "-p", "-ver", "-o", "-r", "-out", "dest", "-j", "2", "-v2", "a.jpg"])
+            .unwrap();
+        let ParseOutcome::Run(cfg) = out else {
+            panic!("expected Run");
+        };
+        assert!(cfg.discard_meta);
+        assert_eq!(cfg.error_tolerance, ErrorTolerance::Permissive);
+        assert!(cfg.verify);
+        assert!(cfg.overwrite);
+        assert!(cfg.recursive);
+        assert_eq!(cfg.out_dir.as_deref(), Some(Path::new("dest")));
+        assert_eq!(cfg.jobs, 2);
+        assert_eq!(cfg.verbosity, 2);
+        assert_eq!(cfg.inputs, vec![PathBuf::from("a.jpg")]);
+    }
+
+    #[test]
+    fn parses_inline_forms_and_separator() {
+        let out = parse_args([
+            "--discard-meta",
+            "--permissive",
+            "--verify",
+            "--overwrite",
+            "--recursive",
+            "-out=out_a",
+            "-j0",
+            "--quiet",
+            "-np",
+            "--",
+            "-weird.jpg",
+        ])
+        .unwrap();
+        let ParseOutcome::Run(cfg) = out else {
+            panic!("expected Run");
+        };
+        assert!(cfg.discard_meta);
+        assert_eq!(cfg.error_tolerance, ErrorTolerance::Permissive);
+        assert!(cfg.verify);
+        assert!(cfg.overwrite);
+        assert!(cfg.recursive);
+        assert_eq!(cfg.out_dir.as_deref(), Some(Path::new("out_a")));
+        assert!(cfg.jobs >= 1);
+        assert_eq!(cfg.verbosity, 0);
+        assert_eq!(cfg.inputs, vec![PathBuf::from("-weird.jpg")]);
+    }
+
+    #[test]
+    fn maps_extensions_case_insensitively() {
+        assert_eq!(
+            replace_or_append_ext(Path::new("dir/PHOTO.JPEG"), Format::Jpg),
+            PathBuf::from("dir/PHOTO.pjg")
+        );
+        assert_eq!(
+            replace_or_append_ext(Path::new("dir/photo.pjg"), Format::Pjg),
+            PathBuf::from("dir/photo.jpg")
+        );
+        assert_eq!(
+            replace_or_append_ext(Path::new("dir/raw.bin"), Format::Jpg),
+            PathBuf::from("dir/raw.bin.pjg")
+        );
+        assert_eq!(
+            replace_or_append_ext(Path::new("dir/raw.dat"), Format::Pjg),
+            PathBuf::from("dir/raw.dat.jpg")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_flags_and_missing_inputs() {
+        assert!(parse_args::<[&str; 0], &str>([]).is_err());
+        assert!(parse_args(["--unknown"]).is_err());
+        assert!(parse_args(["-out="]).is_err());
+        assert!(parse_args(["-out", ""]).is_err());
+        assert!(parse_args(["--jobs", "abc", "a.jpg"]).is_err());
+    }
+}

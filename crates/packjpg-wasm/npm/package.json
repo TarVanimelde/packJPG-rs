@@ -1,0 +1,44 @@
+{
+  "name": "@tarvanimelde/packjpg-wasm",
+  "version": "0.1.0",
+  "description": "WebAssembly lossless JPEG <-> PJG recompressor (100% bit-identical to C++ packJPG v2.5n), built from pure-Rust packJPG-rs",
+  "type": "module",
+  "main": "./packjpg-sdk.mjs",
+  "types": "./packjpg-sdk.d.ts",
+  "exports": {
+    ".": {
+      "types": "./packjpg-sdk.d.ts",
+      "default": "./packjpg-sdk.mjs"
+    },
+    "./wasm": "./packjpg.js"
+  },
+  "files": [
+    "packjpg-sdk.mjs",
+    "packjpg-sdk.d.ts",
+    "packjpg.js",
+    "packjpg.wasm",
+    "README.md",
+    "LICENSE",
+    "COPYING"
+  ],
+  "license": "LGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TarVanimelde/packJPG-rs.git"
+  },
+  "homepage": "https://github.com/TarVanimelde/packJPG-rs",
+  "bugs": {
+    "url": "https://github.com/TarVanimelde/packJPG-rs/issues"
+  },
+  "keywords": [
+    "packjpg",
+    "jpeg",
+    "lossless",
+    "compression",
+    "wasm",
+    "webassembly"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

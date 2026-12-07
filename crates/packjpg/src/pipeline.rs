@@ -6,6 +6,7 @@ use crate::pjg_codec::{
     adapt_icos, check_range_and_build_zdst, pack_pjg, predict_dc, unpack_pjg, unpredict_dc,
 };
 
+/// Detects whether an input buffer begins with JPEG (`0xFF 0xD8`) or PJG (`"JS"`) magic bytes.
 #[inline]
 pub fn probe_format(input: &[u8]) -> Format {
     if input.len() < 2 {
@@ -103,13 +104,18 @@ pub fn run_decompress_pipeline(
     Ok(out)
 }
 
+/// Output bytes together with non-fatal warnings and detected input format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertDetails {
+    /// Encoded `.pjg` or reconstructed `.jpg` payload.
     pub output: Vec<u8>,
+    /// Non-fatal warning message when `ErrorTolerance::Permissive` tolerated minor issues.
     pub warning: Option<String>,
+    /// Detected source stream format (`Format::Jpg` or `Format::Pjg`).
     pub format: Format,
 }
 
+/// Auto-detects JPEG vs. PJG input and converts it in memory, returning [`ConvertDetails`].
 pub fn convert_with_details(
     input: &[u8],
     opts: &CodecOptions,
@@ -153,10 +159,12 @@ pub fn convert_with_details(
     })
 }
 
+/// Auto-detects JPEG vs. PJG input and converts it in memory.
 pub fn convert(input: &[u8], opts: &CodecOptions) -> Result<Vec<u8>, CodecError> {
     convert_with_details(input, opts).map(|d| d.output)
 }
 
+/// Losslessly compresses a JPEG buffer (`0xFF 0xD8`) into a packJPG `.pjg` stream.
 pub fn compress(jpeg: &[u8], opts: &CodecOptions) -> Result<Vec<u8>, CodecError> {
     if probe_format(jpeg) != Format::Jpg {
         return Err(CodecError::fatal(
@@ -167,6 +175,7 @@ pub fn compress(jpeg: &[u8], opts: &CodecOptions) -> Result<Vec<u8>, CodecError>
     convert(jpeg, opts)
 }
 
+/// Restores a packJPG `.pjg` stream (`"JS"`) back into its exact original JPEG bytes.
 pub fn decompress(pjg: &[u8], opts: &CodecOptions) -> Result<Vec<u8>, CodecError> {
     if probe_format(pjg) != Format::Pjg {
         return Err(CodecError::fatal(

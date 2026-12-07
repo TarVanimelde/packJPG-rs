@@ -2,11 +2,13 @@
 resolver = "2"
 members = [
     "crates/packjpg",
+    "crates/packjpg-cli",
     "crates/packjpg-wasm",
     "crates/packjpg-cpp-oracle",
 ]
 default-members = [
     "crates/packjpg",
+    "crates/packjpg-cli",
     "crates/packjpg-wasm",
 ]
 exclude = ["fuzz"]
