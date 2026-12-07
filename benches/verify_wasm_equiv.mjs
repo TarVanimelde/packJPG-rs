@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-const demoDir = '/home/antigravity/TarVanimelde/packjpg-wasm-demo';
+const demoDir = process.env.WASM_PKG_DIR || '/home/antigravity/TarVanimelde/packjpg-wasm-demo';
 
 function sha256(bytes) {
 	return crypto.createHash('sha256').update(bytes).digest('hex');

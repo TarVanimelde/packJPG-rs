@@ -7,7 +7,7 @@ import zlib from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-const demoDir = '/home/antigravity/TarVanimelde/packjpg-wasm-demo';
+const demoDir = process.env.WASM_PKG_DIR || '/home/antigravity/TarVanimelde/packjpg-wasm-demo';
 const baseDir = path.join(repoRoot, 'target', 'emscripten_baseline');
 const benchDir = path.join(repoRoot, 'target', 'bench_corpus');
 

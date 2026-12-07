@@ -6,8 +6,8 @@ use crate::context::{
 };
 use crate::error::{CodecError, ErrorTolerance, StageId, WarningState};
 use crate::math::{
-    b_short, bit_n_i16, bit_n_i32, devli, e_devli, e_envli, envli, fdiv2, jpg_vli_bitlen,
-    lbits_u8, rbits_u8,
+    b_short, bit_n_i16, bit_n_i32, devli, e_devli, e_envli, envli, jpg_vli_bitlen, lbits_u8,
+    rbits_u8,
 };
 use crate::tables::{CONF_NTRS, CONF_SEGM, CONF_SETS};
 
@@ -213,6 +213,23 @@ impl BlockTile {
         &self.data[dpos & 31]
     }
 
+    #[inline(always)]
+    fn get_block_mut(
+        &mut self,
+        flat: &[i16],
+        bc: usize,
+        dpos: usize,
+        from: usize,
+        to: usize,
+        sal: u8,
+    ) -> &mut [i16; 64] {
+        let off = dpos.wrapping_sub(self.base);
+        if off >= self.len {
+            self.refill(flat, bc, dpos, from, to, sal);
+        }
+        &mut self.data[dpos & 31]
+    }
+
     #[cold]
     #[inline(never)]
     fn refill(&mut self, flat: &[i16], bc: usize, dpos: usize, from: usize, to: usize, sal: u8) {
@@ -228,13 +245,19 @@ impl BlockTile {
                     dst[bpos] = v;
                 }
             }
+        } else if sal >= 16 {
+            for dst in &mut self.data[..len] {
+                dst[from..=to].fill(0);
+            }
         } else {
             let p = u32::from(sal);
+            let mask = (1i32 << p) - 1;
             for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
                 let bpos = from + rel;
                 let src = &band[base..base + len];
                 for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
-                    dst[bpos] = fdiv2(i32::from(v), p) as i16;
+                    let v32 = i32::from(v);
+                    dst[bpos] = ((v32 + ((v32 >> 31) & mask)) >> p) as i16;
                 }
             }
         }
@@ -338,14 +361,12 @@ fn jpg_encode_eobrun(
         if actbl.max_eobrun == 0 {
             return false;
         }
-        let mut best_s: Option<usize> = None;
-        for s in (0..=14).rev() {
-            if actbl.clen[s << 4] > 0 && (1i32 << s) <= *eobrun {
-                best_s = Some(s);
-                break;
-            }
-        }
-        let Some(s) = best_s else {
+        let top_s = (31 - (*eobrun as u32).leading_zeros()).min(14) as usize;
+        let s = if actbl.clen[top_s << 4] > 0 {
+            top_s
+        } else if let Some(found) = (0..top_s).rev().find(|&k| actbl.clen[k << 4] > 0) {
+            found
+        } else {
             return false;
         };
         let max_for_s = (2i32 << s) - 1;
@@ -355,10 +376,9 @@ fn jpg_encode_eobrun(
         }
         let hc = s << 4;
         let n = e_envli(s as u32, chunk) as u16;
-        if !huffw.write_u16(actbl.cval[hc], usize::from(actbl.clen[hc])) {
-            return false;
-        }
-        if !huffw.write_u16(n, s) {
+        let clen = u32::from(actbl.clen[hc]);
+        let combined = (u32::from(actbl.cval[hc]) << (s as u32)) | u32::from(n);
+        if !huffw.write_u32(combined, clen + (s as u32)) {
             return false;
         }
         *eobrun -= chunk;
@@ -366,15 +386,63 @@ fn jpg_encode_eobrun(
     true
 }
 
-#[inline]
-fn jpg_encode_crbits(huffw: &mut BitWriter, storw: &mut Vec<u8>) -> bool {
-    for &bit in storw.iter() {
-        if !huffw.write_bit(bit) {
-            return false;
+struct CrBitBuf {
+    words: Vec<u32>,
+    cur: u32,
+    bits: u32,
+}
+
+impl CrBitBuf {
+    fn new() -> Self {
+        let mut words = Vec::new();
+        let _ = words.try_reserve(128);
+        Self {
+            words,
+            cur: 0,
+            bits: 0,
         }
     }
-    storw.clear();
-    true
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.bits == 0
+    }
+
+    #[inline(always)]
+    fn push_bit(&mut self, bit: u32) -> bool {
+        self.cur = (self.cur << 1) | (bit & 1);
+        self.bits += 1;
+        if self.bits == 32 {
+            if self.words.len() == self.words.capacity() {
+                let grow = self.words.capacity().max(128);
+                if self.words.try_reserve(grow).is_err() {
+                    return false;
+                }
+            }
+            self.words.push(self.cur);
+            self.cur = 0;
+            self.bits = 0;
+        }
+        true
+    }
+
+    #[inline]
+    fn flush_to(&mut self, huffw: &mut BitWriter) -> bool {
+        for &w in &self.words {
+            if !huffw.write_u32(w, 32) {
+                return false;
+            }
+        }
+        self.words.clear();
+        if self.bits != 0 {
+            if !huffw.write_u32(self.cur, self.bits) {
+                return false;
+            }
+            self.cur = 0;
+            self.bits = 0;
+        }
+        true
+    }
 }
 
 #[inline]
@@ -568,7 +636,7 @@ fn jpg_encode_ac_prg_fs(
     let mut z = 0usize;
     for &val in &block[from..=to] {
         if val != 0 {
-            if !jpg_encode_eobrun(huffw, actbl, eobrun, true) {
+            if *eobrun > 0 && !jpg_encode_eobrun(huffw, actbl, eobrun, true) {
                 return -1;
             }
             while z >= 16 {
@@ -689,7 +757,7 @@ fn jpg_decode_ac_prg_sa(
 #[inline]
 fn jpg_encode_ac_prg_sa(
     huffw: &mut BitWriter,
-    storw: &mut Vec<u8>,
+    storw: &mut CrBitBuf,
     actbl: &HuffCodes,
     block: &[i16; 64],
     eobrun: &mut i32,
@@ -707,7 +775,7 @@ fn jpg_encode_ac_prg_sa(
     if eob > from
         && *eobrun > 0
         && (!jpg_encode_eobrun(huffw, actbl, eobrun, storw.is_empty())
-            || !jpg_encode_crbits(huffw, storw))
+            || (!storw.is_empty() && !storw.flush_to(huffw)))
     {
         return -1;
     }
@@ -719,44 +787,30 @@ fn jpg_encode_ac_prg_sa(
             if z == 16 {
                 if actbl.clen[0xF0] == 0
                     || !huffw.write_u16(actbl.cval[0xF0], usize::from(actbl.clen[0xF0]))
-                    || !jpg_encode_crbits(huffw, storw)
+                    || (!storw.is_empty() && !storw.flush_to(huffw))
                 {
                     return -1;
                 }
                 z = 0;
             }
         } else if val == 1 || val == -1 {
-            let s = jpg_vli_bitlen(i32::from(val)) as u32;
-            let n = envli(s, i32::from(val)) as u16;
-            let hc = (z << 4) + (s as usize);
-            if actbl.clen[hc] == 0
-                || !huffw.write_u16(actbl.cval[hc], usize::from(actbl.clen[hc]))
-                || !huffw.write_u16(n, s as usize)
-                || !jpg_encode_crbits(huffw, storw)
+            let hc = (z << 4) | 1;
+            let clen = u32::from(actbl.clen[hc]);
+            if clen == 0
+                || !huffw.write_u32((u32::from(actbl.cval[hc]) << 1) | u32::from(val > 0), clen + 1)
+                || (!storw.is_empty() && !storw.flush_to(huffw))
             {
                 return -1;
             }
             z = 0;
-        } else {
-            if storw.len() == storw.capacity() {
-                let grow = storw.capacity().max(256);
-                if storw.try_reserve(grow).is_err() {
-                    return -1;
-                }
-            }
-            storw.push((val & 1) as u8);
+        } else if !storw.push_bit(val as u32) {
+            return -1;
         }
     }
 
     for &val in &block[eob..=to] {
-        if val != 0 {
-            if storw.len() == storw.capacity() {
-                let grow = storw.capacity().max(256);
-                if storw.try_reserve(grow).is_err() {
-                    return -1;
-                }
-            }
-            storw.push((val & 1) as u8);
+        if val != 0 && !storw.push_bit(val as u32) {
+            return -1;
         }
     }
 
@@ -767,7 +821,7 @@ fn jpg_encode_ac_prg_sa(
         *eobrun += 1;
         if *eobrun == i32::from(actbl.max_eobrun)
             && (!jpg_encode_eobrun(huffw, actbl, eobrun, storw.is_empty())
-                || !jpg_encode_crbits(huffw, storw))
+                || (!storw.is_empty() && !storw.flush_to(huffw)))
         {
             return -1;
         }
@@ -2227,25 +2281,22 @@ pub fn decode_jpeg(
                         let aci = geom.cmpnfo[cmp].huffac;
                         let max_eob = i32::from(huff.max_eobrun[1][aci]);
                         let bc = geom.cmpnfo[cmp].bc;
+                        let shift = 1i32 << scan.cs_sal;
                         while sta == 0 {
-                            {
-                                let tile_blk = tile.get_block(
-                                    &coeffs.colldata[cmp],
-                                    bc,
-                                    dpos,
-                                    scan.cs_from,
-                                    scan.cs_to,
-                                    0,
-                                );
-                                block[scan.cs_from..=scan.cs_to]
-                                    .copy_from_slice(&tile_blk[scan.cs_from..=scan.cs_to]);
-                            }
+                            let tile_blk = tile.get_block_mut(
+                                &coeffs.colldata[cmp],
+                                bc,
+                                dpos,
+                                scan.cs_from,
+                                scan.cs_to,
+                                0,
+                            );
                             let eob = if eobrun == 0 {
                                 let mut trailing_zrl = false;
                                 let e = jpg_decode_ac_prg_sa(
                                     &mut huffr,
                                     &huff.trees[1][aci],
-                                    &mut block,
+                                    tile_blk,
                                     &mut eobrun,
                                     scan.cs_from,
                                     scan.cs_to,
@@ -2280,7 +2331,7 @@ pub fn decode_jpeg(
                             } else {
                                 jpg_decode_eobrun_sa(
                                     &mut huffr,
-                                    &mut block,
+                                    tile_blk,
                                     scan.cs_from,
                                     scan.cs_to,
                                 );
@@ -2288,9 +2339,11 @@ pub fn decode_jpeg(
                                 0
                             };
 
-                            for (off, &val) in block[scan.cs_from..=scan.cs_to].iter().enumerate() {
-                                let delta = i32::from(val) * (1i32 << scan.cs_sal);
-                                if delta != 0 {
+                            for (off, &val) in
+                                tile_blk[scan.cs_from..=scan.cs_to].iter().enumerate()
+                            {
+                                if val != 0 {
+                                    let delta = i32::from(val) * shift;
                                     let idx = (scan.cs_from + off) * bc + dpos;
                                     let cur = i32::from(coeffs.colldata[cmp][idx]);
                                     let Some(updated) = checked_short(cur + delta) else {
@@ -2410,8 +2463,7 @@ pub fn recode_jpeg(
     if !huffw.try_reserve(init_cap) {
         return Err(CodecError::OutOfMemory);
     }
-    let mut storw = Vec::<u8>::new();
-    let _ = storw.try_reserve(4096);
+    let mut storw = CrBitBuf::new();
 
     bufs.scnc = 0;
     bufs.rstc = 0;
@@ -2691,7 +2743,7 @@ pub fn recode_jpeg(
                                 &huff.codes[1][aci],
                                 &mut eobrun,
                                 storw.is_empty(),
-                            ) || !jpg_encode_crbits(&mut huffw, &mut storw))
+                            ) || (!storw.is_empty() && !storw.flush_to(&mut huffw)))
                         {
                             sta = -1;
                         }
@@ -2744,4 +2796,47 @@ pub fn recode_jpeg(
     // masked by `reserve(+1)` and ignored by `merge_jpeg`; intentionally omitted here.
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::fdiv2;
+
+    #[test]
+    fn branchless_fdiv2_matches_exhaustive() {
+        for p in 1..=15u32 {
+            let mask = (1i32 << p) - 1;
+            for v in i16::MIN..=i16::MAX {
+                let v32 = i32::from(v);
+                let fast = ((v32 + ((v32 >> 31) & mask)) >> p) as i16;
+                let exact = fdiv2(v32, p) as i16;
+                assert_eq!(fast, exact, "v={v} p={p}");
+            }
+        }
+    }
+
+    #[test]
+    fn crbitbuf_matches_bitwriter_roundtrip() {
+        for &len in &[0usize, 1, 31, 32, 33, 100] {
+            let mut bw_ref = BitWriter::new(1, 1024);
+            let mut bw_cr = BitWriter::new(1, 1024);
+            let mut cr = CrBitBuf::new();
+            assert!(cr.is_empty());
+
+            // Run two flush cycles to exercise clear() reuse.
+            for cycle in 0..2 {
+                for i in 0..len {
+                    let bit = ((i * 11 + cycle * 7 + (i >> 2)) & 1) as u32;
+                    assert!(bw_ref.write_bit(bit as u8));
+                    assert!(cr.push_bit(bit));
+                }
+                assert_eq!(cr.is_empty(), len == 0);
+                assert!(cr.flush_to(&mut bw_cr));
+                assert!(cr.is_empty());
+            }
+
+            assert_eq!(bw_cr.into_bytes(), bw_ref.into_bytes(), "len={len}");
+        }
+    }
 }
