@@ -658,14 +658,14 @@ impl<'a> ArithmeticDecoder<'a> {
 
     #[inline(never)]
     fn normalize_slow(&mut self, mut clow_local: u32, mut chigh_local: u32) -> Result<(), AriError> {
-        if self.bits_left < 31 {
-            return self.normalize_slow_refill(clow_local, chigh_local);
-        }
         let mut ccode_local = self.ccode;
         let mut bit_buf = self.bit_buf;
         let mut bits_left = self.bits_left;
         if ((clow_local ^ chigh_local) & CODER_LIMIT050) == 0 {
             let k = (((clow_local ^ chigh_local) << 1) | 1).leading_zeros();
+            if (bits_left as u32) < k {
+                return self.normalize_slow_refill(clow_local, chigh_local);
+            }
             if self.eof_zero_bytes > 8 {
                 self.eof_e12_bits = self.eof_e12_bits.saturating_add(k);
                 if self.eof_e12_bits > 64 {
@@ -682,7 +682,12 @@ impl<'a> ArithmeticDecoder<'a> {
             if ((clow_local & !chigh_local) & CODER_LIMIT025) != 0 {
                 debug_assert!(clow_local <= ccode_local && ccode_local <= chigh_local);
                 let e3 = (((!clow_local) | chigh_local) << 2 | 3).leading_zeros();
-                debug_assert!(bits_left >= e3 as i32);
+                if (bits_left as u32) < e3 {
+                    self.bit_buf = bit_buf;
+                    self.bits_left = bits_left;
+                    self.ccode = ccode_local;
+                    return self.normalize_slow_e3_refill(clow_local, chigh_local);
+                }
                 let bits = (bit_buf >> (64 - e3)) as u32;
                 bit_buf <<= e3;
                 bits_left -= e3 as i32;
@@ -696,7 +701,9 @@ impl<'a> ArithmeticDecoder<'a> {
             debug_assert!(((clow_local & !chigh_local) & CODER_LIMIT025) != 0);
             debug_assert!(clow_local <= ccode_local && ccode_local <= chigh_local);
             let e3 = (((!clow_local) | chigh_local) << 2 | 3).leading_zeros();
-            debug_assert!(bits_left >= e3 as i32);
+            if (bits_left as u32) < e3 {
+                return self.normalize_slow_e3_refill(clow_local, chigh_local);
+            }
             let bits = (bit_buf >> (64 - e3)) as u32;
             bit_buf <<= e3;
             bits_left -= e3 as i32;
@@ -719,12 +726,51 @@ impl<'a> ArithmeticDecoder<'a> {
     #[inline(never)]
     fn normalize_slow_refill(
         &mut self,
-        clow_local: u32,
-        chigh_local: u32,
+        mut clow_local: u32,
+        mut chigh_local: u32,
     ) -> Result<(), AriError> {
-        self.fill_bit_reservoir()?;
-        debug_assert!(self.bits_left >= 57);
-        self.normalize_slow(clow_local, chigh_local)
+        let mut ccode_local = self.ccode;
+        let k = (((clow_local ^ chigh_local) << 1) | 1).leading_zeros();
+        if self.eof_zero_bytes > 8 {
+            self.eof_e12_bits = self.eof_e12_bits.saturating_add(k);
+            if self.eof_e12_bits > 64 {
+                return Err(AriError::UnexpectedEof);
+            }
+        }
+        let bits = self.read_bits(k as i32)?;
+        clow_local = (clow_local << k) & MASK100;
+        chigh_local = (!((!chigh_local) << k)) & MASK100;
+        ccode_local = ((ccode_local << k) | bits) & MASK100;
+        self.ccode = ccode_local;
+
+        if ((clow_local & !chigh_local) & CODER_LIMIT025) != 0 {
+            return self.normalize_slow_e3_refill(clow_local, chigh_local);
+        }
+        self.chigh = chigh_local;
+        self.clow = clow_local;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn normalize_slow_e3_refill(
+        &mut self,
+        mut clow_local: u32,
+        mut chigh_local: u32,
+    ) -> Result<(), AriError> {
+        let mut ccode_local = self.ccode;
+        while clow_local >= CODER_LIMIT025 && chigh_local < CODER_LIMIT075 {
+            clow_local &= CODER_LIMIT025 - 1;
+            chigh_local ^= CODER_LIMIT025 + CODER_LIMIT050;
+            ccode_local -= CODER_LIMIT025;
+            clow_local <<= 1;
+            chigh_local = (chigh_local << 1) + 1;
+            ccode_local = (ccode_local << 1) | self.read_bits(1)?;
+        }
+        self.chigh = chigh_local;
+        self.clow = clow_local;
+        self.ccode = ccode_local;
+        Ok(())
     }
 
     #[inline(always)]
@@ -4183,6 +4229,279 @@ mod tests {
             }
             check(&mut dec, 14, 18, 128);
             check(&mut dec, 3, 5, 16);
+        }
+    }
+
+    #[test]
+    fn decoder_normalize_slow_refill_and_k_plus_e3_edges() {
+        // 1. Exhaustive check that k + e3 <= 31 for all boundary normalization intervals
+        for k_bits in 0u32..=30 {
+            let lead_pat = ((k_bits & 1) * (CODER_LIMIT100 - 1)) & !((1u32 << (31 - k_bits)) - 1);
+            let sub = 1u32 << (30 - k_bits);
+            // Inside bit position (30 - k_bits): put 0 at lo, 1 at hi so E1/E2 shifts exactly k_bits
+            // then put maximal E3 pattern below that if k_bits < 30.
+            let mut lo = lead_pat & !(sub);
+            let mut hi = (lead_pat | sub) - 1;
+            if k_bits < 30 {
+                // Make after shifting by k_bits: bit30(lo)=0, bit29..=..=1 -> bit29(hi)=0
+                let e3_mask = sub - 1;
+                let lo2 = (lead_pat & !((sub << 1) - 1)) | (e3_mask >> 1);
+                let hi2 = (lead_pat & !((sub << 1) - 1)) | sub;
+                lo = lo2;
+                hi = hi2;
+            }
+            lo &= MASK100;
+            hi &= MASK100;
+            if lo <= hi && hi < CODER_LIMIT100 && ((lo ^ hi) & CODER_LIMIT050) == 0 {
+                let k = (((lo ^ hi) << 1) | 1).leading_zeros();
+                let lo_s = (lo << k) & MASK100;
+                let hi_s = (!((!hi) << k)) & MASK100;
+                let e3 = if ((lo_s & !hi_s) & CODER_LIMIT025) != 0 {
+                    (((!lo_s) | hi_s) << 2 | 3).leading_zeros()
+                } else {
+                    0
+                };
+                assert!(
+                    k + e3 <= 31,
+                    "k + e3 exceeded 31: lo={lo:#x} hi={hi:#x} k={k} e3={e3}"
+                );
+            }
+        }
+        // Degenerate equality clow == chigh -> k == 31, e3 == 0
+        for &v in &[0u32, 1, CODER_LIMIT025, CODER_LIMIT050 - 1, CODER_LIMIT050, MASK100] {
+            let k = (((v ^ v) << 1) | 1).leading_zeros();
+            assert_eq!(k, 31);
+            let lo_s = (v << k) & MASK100;
+            let hi_s = (!((!v) << k)) & MASK100;
+            assert_eq!(lo_s, 0);
+            assert_eq!(hi_s, MASK100);
+            assert_eq!((lo_s & !hi_s) & CODER_LIMIT025, 0);
+        }
+
+        // Pure E3 interval edge cases up to e3 = 30
+        for e3_target in 1u32..=30 {
+            let delta = 1u32 << (30 - e3_target);
+            let lo = CODER_LIMIT050 - delta;
+            let hi = (CODER_LIMIT050 - 1) + delta;
+            assert_ne!((lo ^ hi) & CODER_LIMIT050, 0);
+            assert_ne!((lo & !hi) & CODER_LIMIT025, 0);
+            let e3 = (((!lo) | hi) << 2 | 3).leading_zeros();
+            assert_eq!(e3, e3_target);
+            assert!(e3 <= 30);
+        }
+
+        // 2. Force normalize_slow_refill across bits_left = 0..=64 alignments with mixed E1/E2 + long E3
+        for phase in 0u32..33 {
+            let mut enc = ArithmeticEncoder::new();
+            let mut ops: Vec<(u32, u32, u32)> = Vec::new();
+            for p in 0..phase {
+                let lo = if (p & 1) == 0 { 0 } else { 1 };
+                enc.encode_unchecked(lo, lo + 1, 2).unwrap();
+                ops.push((lo, lo + 1, 2));
+            }
+            // Mixed narrow intervals, long E3 holds, and 1..15 bit normalizations spanning refill boundaries
+            for step in 0..240u32 {
+                let (lo, hi, sc) = match step % 19 {
+                    0..=9 => (1, 3, 4), // E3 hold
+                    10 => (0, 1, 1024), // k ~ 10 + refill cross
+                    11 => (2047, 2048, 2048), // k ~ 11
+                    12 => (0, 3, 64),
+                    13 => (60, 64, 64),
+                    _ => ((step * 17) % 31, ((step * 17) % 31) + 1, 31),
+                };
+                enc.encode_unchecked_small(lo, hi, sc).unwrap();
+                ops.push((lo, hi, sc));
+            }
+            let stream = enc.finalize().unwrap();
+            let mut dec = ArithmeticDecoder::new(&stream).unwrap();
+            for (idx, &(lo, hi, sc)) in ops.iter().enumerate() {
+                let (cstep, diff) = dec.prepare_step_small(sc).unwrap();
+                assert!(
+                    diff >= cstep * lo && diff < cstep * hi,
+                    "phase={phase} idx={idx} sc={sc} diff={diff} not in [{}, {})",
+                    cstep * lo,
+                    cstep * hi
+                );
+                dec.finish_decode_offsets_unchecked(cstep * lo, cstep * hi)
+                    .unwrap();
+            }
+        }
+
+        // 3. Truncated / adversarial short streams must cleanly Ok or Err without panic or spin
+        let patterns: [u8; 5] = [0x00, 0xFF, 0x80, 0x55, 0xAA];
+        for len in 0..=16usize {
+            for &pat in &patterns {
+                let mut buf = vec![pat; len];
+                if pat == 0x80 && len > 1 {
+                    buf[1..].fill(0x00);
+                }
+                if let Ok(mut dec) = ArithmeticDecoder::new(&buf) {
+                    let mut m = FlatModelS2::new(12, 8, 255).unwrap();
+                    let mut b = FlatModelB0::new(255).unwrap();
+                    for step in 0..256u32 {
+                        let res = if (step & 1) == 0 {
+                            m.decode_ctx2(&mut dec, (step % 8) as i32, ((step >> 2) % 8) as i32, 0, 12)
+                                .map(|v| v as u8)
+                        } else if (step & 3) == 1 {
+                            b.decode(&mut dec)
+                        } else {
+                            decode_equiprobable_bit(&mut dec)
+                        };
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_models_stress_exclusions_rescaling_and_boundaries() {
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // 1. FlatModelS2 vs ModelS across max_s, max_c, c_lim, heavy exclusions, fallbacks & flushes
+        for &max_s in &[2usize, 4, 8, 12, 16] {
+            for &max_c in &[2usize, 8, 16, 49] {
+                for &c_lim in &[2i32, 15, 255] {
+                    let mut enc_ref = ArithmeticEncoder::new();
+                    let mut enc_flat = ArithmeticEncoder::new();
+                    let mut m_ref = ModelS::new(max_s as i32, max_c as i32, 2, c_lim).unwrap();
+                    let mut m_flat = FlatModelS2::new(max_s as i32, max_c as i32, c_lim).unwrap();
+
+                    let n_steps = 450usize;
+                    let mut trace = Vec::with_capacity(n_steps);
+                    let full_mask = ((1u32 << max_s) - 1) as u16;
+                    for step in 0..n_steps {
+                        let c1 = (next() as usize % max_c) as i32;
+                        let c2 = (next() as usize % max_c) as i32;
+                        let sb0 = 1 + (next() as usize % max_s);
+                        let em = if sb0 == max_s {
+                            0u16
+                        } else {
+                            full_mask & !((1u16 << sb0) - 1)
+                        };
+                        let sym = (next() as usize % sb0) as i32;
+
+                        m_ref.select_context_2(c1, c2).unwrap();
+                        if sb0 < max_s {
+                            m_ref.exclude_symbols((sb0 as i32) - 1);
+                        }
+                        m_ref.encode(&mut enc_ref, sym).unwrap();
+                        m_flat.encode_ctx2(&mut enc_flat, c1, c2, em, sb0, sym).unwrap();
+
+                        let flush = step == 180 || step == 360;
+                        if flush {
+                            m_ref.flush_model();
+                            m_flat.flush_model();
+                        }
+                        trace.push((c1, c2, em, sb0, sym as u16, flush));
+                    }
+
+                    let b_ref = enc_ref.finalize().unwrap();
+                    let b_flat = enc_flat.finalize().unwrap();
+                    assert_eq!(
+                        b_flat, b_ref,
+                        "FlatModelS2/ModelS mismatch max_s={max_s} max_c={max_c} c_lim={c_lim}"
+                    );
+
+                    let mut dec = ArithmeticDecoder::new(&b_flat).unwrap();
+                    let mut d_flat = FlatModelS2::new(max_s as i32, max_c as i32, c_lim).unwrap();
+                    for (idx, &(c1, c2, em, sb0, sym, flush)) in trace.iter().enumerate() {
+                        let got = d_flat.decode_ctx2(&mut dec, c1, c2, em, sb0).unwrap();
+                        assert_eq!(
+                            got, sym,
+                            "decode mismatch idx={idx} max_s={max_s} max_c={max_c} c_lim={c_lim}"
+                        );
+                        if flush {
+                            d_flat.flush_model();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. FlatModelB0/B1/B2/B3 at boundary c_lim values [2, 255, 2047] vs ModelB
+        for &c_lim in &[2i32, 255, 2047] {
+            let mut enc_ref = ArithmeticEncoder::new();
+            let mut enc_flat = ArithmeticEncoder::new();
+
+            let mut mb0 = ModelB::new(1, 0, c_lim, -1).unwrap();
+            let mut fb0 = FlatModelB0::new(c_lim).unwrap();
+            let mut mb1 = ModelB::new(16, 1, c_lim, -1).unwrap();
+            let mut fb1 = FlatModelB1::<16>::new(c_lim).unwrap();
+            let mut mb2 = ModelB::new(16, 2, c_lim, -1).unwrap();
+            let mut fb2 = FlatModelB2::new(16, c_lim).unwrap();
+            let mut mb3 = ModelB::new(16, 3, c_lim, 16).unwrap();
+            let mut fb3 = FlatModelB3::new(4, c_lim).unwrap();
+
+            let mut trace = Vec::with_capacity(600);
+            for step in 0..600usize {
+                let c1 = (next() as usize % 16) as i32;
+                let c2 = (next() as usize % 16) as i32;
+                let c3 = (next() as usize % 16) as i32;
+                let b0 = (next() & 1) as u8;
+                let b1 = ((next() % 3) == 0) as u8;
+                let b2 = ((next() % 5) == 0) as u8;
+                let b3 = ((next() % 7) == 0) as u8;
+
+                mb0.encode(&mut enc_ref, i32::from(b0)).unwrap();
+                fb0.encode(&mut enc_flat, b0).unwrap();
+
+                mb1.shift_context(c1).unwrap();
+                mb1.encode(&mut enc_ref, i32::from(b1)).unwrap();
+                fb1.encode_ctx(&mut enc_flat, c1, b1).unwrap();
+
+                mb2.shift_context(c1).unwrap();
+                mb2.shift_context(c2).unwrap();
+                mb2.encode(&mut enc_ref, i32::from(b2)).unwrap();
+                fb2.encode_ctx(&mut enc_flat, c1, c2, b2).unwrap();
+
+                mb3.select_context_3(c1, c2, c3).unwrap();
+                mb3.encode(&mut enc_ref, i32::from(b3)).unwrap();
+                fb3.encode_ctx3(&mut enc_flat, c1, c2, c3, b3).unwrap();
+
+                let flush = step == 250 || step == 500;
+                if flush {
+                    mb0.flush_model();
+                    fb0.flush_model();
+                    mb1.flush_model();
+                    fb1.flush_model();
+                    mb2.flush_model();
+                    fb2.flush_model();
+                    mb3.flush_model();
+                    fb3.flush_model();
+                }
+                trace.push((c1, c2, c3, b0, b1, b2, b3, flush));
+            }
+
+            let out_ref = enc_ref.finalize().unwrap();
+            let out_flat = enc_flat.finalize().unwrap();
+            assert_eq!(out_flat, out_ref, "FlatModelB mismatch c_lim={c_lim}");
+
+            let mut dec = ArithmeticDecoder::new(&out_flat).unwrap();
+            let mut db0 = FlatModelB0::new(c_lim).unwrap();
+            let mut db1 = FlatModelB1::<16>::new(c_lim).unwrap();
+            let mut db2 = FlatModelB2::new(16, c_lim).unwrap();
+            let mut db3 = FlatModelB3::new(4, c_lim).unwrap();
+            for &(c1, c2, c3, b0, b1, b2, b3, flush) in &trace {
+                assert_eq!(db0.decode(&mut dec).unwrap(), b0);
+                assert_eq!(db1.decode_ctx(&mut dec, c1).unwrap(), b1);
+                assert_eq!(db2.decode_ctx(&mut dec, c1, c2).unwrap(), b2);
+                assert_eq!(db3.decode_ctx3(&mut dec, c1, c2, c3).unwrap(), b3);
+                if flush {
+                    db0.flush_model();
+                    db1.flush_model();
+                    db2.flush_model();
+                    db3.flush_model();
+                }
+            }
         }
     }
 }

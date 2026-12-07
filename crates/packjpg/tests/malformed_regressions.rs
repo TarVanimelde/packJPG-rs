@@ -269,3 +269,159 @@ fn short_empty_unknown_and_truncated_api_inputs() {
     assert!(convert(&trunc_sof, &strict).is_err());
     assert!(convert(&trunc_sof, &permissive).is_err());
 }
+
+#[test]
+fn adversarial_jpeg_and_pjg_hardening() {
+    let strict = CodecOptions::default();
+    let permissive = CodecOptions {
+        error_tolerance: ErrorTolerance::Permissive,
+        ..CodecOptions::default()
+    };
+    let dm_strict = CodecOptions {
+        discard_meta: true,
+        ..CodecOptions::default()
+    };
+
+    let build_min_1cmp_jpeg = |dqt16_vals: Option<[u16; 64]>, extra_prefix: &[u8], sof_marker: u8, sos_tail: [u8; 3], dri: Option<u16>, entropy: &[u8]| -> Vec<u8> {
+        let mut jpg = vec![0xFF, 0xD8];
+        jpg.extend_from_slice(extra_prefix);
+        if let Some(vals) = dqt16_vals {
+            jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x83, 0x10]);
+            for v in vals {
+                jpg.extend_from_slice(&v.to_be_bytes());
+            }
+        } else {
+            jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+            jpg.extend(std::iter::repeat_n(0x08u8, 64));
+        }
+        jpg.extend_from_slice(&[
+            0xFF, sof_marker, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        for tc_th in [0x00u8, 0x10] {
+            jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, tc_th, 1]);
+            jpg.extend(std::iter::repeat_n(0x00u8, 15));
+            jpg.push(0x00);
+        }
+        if let Some(interval) = dri {
+            jpg.extend_from_slice(&[0xFF, 0xDD, 0x00, 0x04]);
+            jpg.extend_from_slice(&interval.to_be_bytes());
+        }
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00]);
+        jpg.extend_from_slice(&sos_tail);
+        jpg.extend_from_slice(entropy);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        jpg
+    };
+
+    // 1. 16-bit DQT boundary values [1, 2047, 2048, 4095, 4096, 65535] valid roundtrip vs zero rejection
+    let mut edge_dqt = [1u16; 64];
+    edge_dqt[0] = 65535;
+    edge_dqt[1] = 2047;
+    edge_dqt[2] = 2048;
+    edge_dqt[3] = 4095;
+    edge_dqt[4] = 4096;
+    edge_dqt[63] = 1;
+    let valid_16bit = build_min_1cmp_jpeg(Some(edge_dqt), &[], 0xC0, [0x00, 0x3F, 0x00], None, &[0x00]);
+    let pjg_16 = convert(&valid_16bit, &strict).expect("16-bit edge DQT compress");
+    let rt_16 = convert(&pjg_16, &strict).expect("16-bit edge DQT decompress");
+    assert_eq!(rt_16, valid_16bit);
+
+    let mut zero_dc_16 = edge_dqt;
+    zero_dc_16[0] = 0;
+    let bad_zero_dc_16 = build_min_1cmp_jpeg(Some(zero_dc_16), &[], 0xC0, [0x00, 0x3F, 0x00], None, &[0x00]);
+    assert!(convert(&bad_zero_dc_16, &strict).is_err());
+
+    let mut zero_ac_16 = edge_dqt;
+    zero_ac_16[37] = 0;
+    let bad_zero_ac_16 = build_min_1cmp_jpeg(Some(zero_ac_16), &[], 0xC0, [0x00, 0x3F, 0x00], None, &[0x00]);
+    assert!(convert(&bad_zero_ac_16, &strict).is_err());
+
+    // 2. Invalid progressive SOS parameter matrix
+    let bad_sos_params: &[[u8; 3]] = &[
+        [0x05, 0x01, 0x00], // Ss > Se
+        [0x00, 0x3F, 0x00], // progressive Ss==0 && Se==63
+        [0x01, 0x3F, 0xC0], // Ah = 12
+        [0x01, 0x3F, 0x0C], // Al = 12
+        [0x01, 0x3F, 0x12], // Al > Ah (Ah=1, Al=2)
+    ];
+    for &tail in bad_sos_params {
+        let bad_prog = build_min_1cmp_jpeg(None, &[], 0xC2, tail, None, &[0x00]);
+        assert!(convert(&bad_prog, &strict).is_err(), "bad prog SOS {tail:?} must reject");
+        let _ = convert(&bad_prog, &permissive);
+        assert!(convert(&bad_prog, &dm_strict).is_err());
+    }
+    // Ns = 0 and Ns = 5
+    for bad_ns in [0u8, 5u8] {
+        let mut j = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        j.extend(std::iter::repeat_n(0x08u8, 64));
+        j.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00]);
+        j.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, bad_ns, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9]);
+        assert!(convert(&j, &strict).is_err());
+        assert!(convert(&j, &permissive).is_err());
+    }
+
+    // 3. 0xFF fill-byte storm before markers and DRI/RST mismatch
+    let fill_storm = vec![0xFFu8; 4096];
+    let storm_jpg = build_min_1cmp_jpeg(None, &fill_storm, 0xC0, [0x00, 0x3F, 0x00], None, &[0x00]);
+    let _ = convert(&storm_jpg, &strict);
+    let _ = convert(&storm_jpg, &permissive);
+
+    let dri_zero = build_min_1cmp_jpeg(None, &[], 0xC0, [0x00, 0x3F, 0x00], Some(0), &[0x00]);
+    let _ = convert(&dri_zero, &strict);
+    let _ = convert(&dri_zero, &permissive);
+
+    let dri_wrong_rst = build_min_1cmp_jpeg(None, &[], 0xC0, [0x00, 0x3F, 0x00], Some(1), &[0x00, 0xFF, 0xD3]);
+    let _ = convert(&dri_wrong_rst, &strict);
+    let _ = convert(&dri_wrong_rst, &permissive);
+
+    // 4. Stacked 0x00 custom-settings PJG headers + invalid bounds + short arithmetic runs
+    let bad_custom_cases: &[&[u8]] = &[
+        b"JS\x00\x0b\x00\x00\x00\x01\x01\x01\x01\x19\x00", // nois_trs[0] == 11
+        b"JS\x00\x00\x00\x00\x00\x00\x01\x01\x01\x19\x00", // segm_cnt[0] == 0
+        b"JS\x00\x00\x00\x00\x00\x32\x01\x01\x01\x19\x00", // segm_cnt[0] == 50
+    ];
+    for &c in bad_custom_cases {
+        assert!(convert(c, &strict).is_err());
+        assert!(convert(c, &permissive).is_err());
+    }
+
+    let mut stacked_pjg = Vec::from(&b"JS"[..]);
+    for _ in 0..100 {
+        stacked_pjg.extend_from_slice(&[0x00, 6, 6, 6, 6, 10, 10, 10, 10]);
+    }
+    stacked_pjg.extend_from_slice(&[0x19, 0x00, 0x00, 0x00]);
+    assert!(convert(&stacked_pjg, &strict).is_err());
+    assert!(convert(&stacked_pjg, &permissive).is_err());
+
+    for &byte in &[0x00u8, 0xFF, 0x80, 0x55, 0xAA] {
+        for len in 1..=64usize {
+            let mut s = Vec::with_capacity(3 + len);
+            s.extend_from_slice(b"JS\x19");
+            s.extend(std::iter::repeat_n(byte, len));
+            assert!(convert(&s, &strict).is_err());
+            assert!(convert(&s, &permissive).is_err());
+        }
+    }
+
+    // 5. Lazy bit-reservoir refill EOF parity regression (fuzz repro struct-pjg #848)
+    let pjg_lazy_refill_eof: [u8; 207] = [
+        0x4A, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x31, 0x31, 0x31, 0x31, 0x19, 0x01, 0x8E, 0x71, 0x8B,
+        0xCB, 0x8F, 0xA3, 0xC7, 0xF6, 0xFD, 0xBF, 0xA1, 0xE4, 0x93, 0x9B, 0x97, 0x84, 0x05, 0x7B, 0x01,
+        0xA4, 0x87, 0x98, 0x19, 0xFD, 0xC9, 0xC2, 0x5A, 0xF3, 0x97, 0x8A, 0xE3, 0xBE, 0x56, 0xDE, 0x43,
+        0x67, 0xA5, 0xEB, 0xE3, 0x9F, 0xBD, 0x47, 0x02, 0xA8, 0xCD, 0x0F, 0xC6, 0x67, 0xB6, 0xD2, 0x5F,
+        0xE6, 0x84, 0x99, 0x6D, 0x67, 0x38, 0x18, 0x9B, 0x79, 0x0D, 0x20, 0x8A, 0x9B, 0x1C, 0xDB, 0x6E,
+        0x25, 0x66, 0x65, 0x08, 0x63, 0x6D, 0x2A, 0xB1, 0x32, 0x34, 0x30, 0x52, 0xF3, 0x30, 0xCE, 0x34,
+        0xB0, 0xE5, 0x13, 0x21, 0xB6, 0x6A, 0x6F, 0xAE, 0x27, 0xF0, 0x9C, 0x1A, 0xE9, 0xFA, 0xC9, 0x4A,
+        0x34, 0x3C, 0xA3, 0xDB, 0x7B, 0x29, 0xAE, 0x8D, 0xF7, 0x07, 0xA9, 0x04, 0x1D, 0x36, 0x7F, 0x83,
+        0x89, 0x66, 0x72, 0x51, 0x87, 0x0A, 0xC6, 0xD5, 0xE6, 0x7D, 0xED, 0x34, 0xC9, 0xDD, 0xD8, 0x2F,
+        0x8F, 0x76, 0xB6, 0xF0, 0x79, 0x3B, 0x79, 0x05, 0xB6, 0x37, 0x7A, 0xE7, 0x0A, 0x83, 0xC1, 0x18,
+        0x16, 0xDE, 0xBB, 0x52, 0x19, 0x64, 0xFD, 0x78, 0xA2, 0x48, 0xA7, 0x93, 0x04, 0x7A, 0x4D, 0xE0,
+        0x82, 0x51, 0x90, 0xCD, 0x0C, 0x40, 0xDC, 0xAC, 0x40, 0xB5, 0x79, 0xD2, 0xB9, 0x86, 0x26, 0x32,
+        0x3C, 0x30, 0x0A, 0xD6, 0x38, 0x11, 0xC2, 0x9A, 0xF0, 0x28, 0x3F, 0xDB, 0x01, 0x91, 0x66,
+    ];
+    let jpg_out = convert(&pjg_lazy_refill_eof, &strict)
+        .expect("lazy-refill EOF parity reproducer must succeed");
+    assert!(jpg_out.starts_with(&[0xFF, 0xD8]));
+    let _ = convert(&jpg_out, &strict);
+    let _ = convert(&jpg_out, &permissive);
+}

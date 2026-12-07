@@ -1662,7 +1662,8 @@ fn idct_with_dc(dc: &[i16], bands: &[&[i16]; 7], w: &[i32; 8], dpos: usize) -> i
 fn scale_dc_pred(mut pred: i32, q0: u32, recip: &RecipTable) -> i32 {
     pred = clamped_i32(-(1024 * DCT_RSC_FACTOR), 1016 * DCT_RSC_FACTOR, pred);
     if q0 == 0 {
-        pred /= q0 as i32;
+        debug_assert!(q0 > 0);
+        return 0;
     } else {
         let mag = recip.div_u32(pred.unsigned_abs(), q0) as i32;
         pred = if pred < 0 { -mag } else { mag };
@@ -2183,4 +2184,106 @@ pub fn unpack_pjg(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{convert, CodecOptions, ErrorTolerance};
+
+    fn build_crafted_pjg(hdrdata: &[u8], padbit: u8, rst_err: Option<&[u8]>) -> Vec<u8> {
+        let mut enc = ArithmeticEncoder::new();
+        pjg_encode_generic(&mut enc, hdrdata).unwrap();
+        encode_equiprobable_bit(&mut enc, padbit).unwrap();
+        encode_equiprobable_bit(&mut enc, u8::from(rst_err.is_some())).unwrap();
+        if let Some(re) = rst_err {
+            pjg_encode_generic(&mut enc, re).unwrap();
+        }
+        let body = enc.finalize().unwrap();
+        let mut pjg = Vec::with_capacity(3 + body.len());
+        pjg.extend_from_slice(b"JS\x19");
+        pjg.extend_from_slice(&body);
+        pjg
+    }
+
+    fn minimal_valid_pjg_header() -> Vec<u8> {
+        let mut hdr = Vec::new();
+        // DQT id=0, prec=0; delta-encoded [0x10; 64] => [0x10, 0x00 * 63]
+        hdr.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00, 0x10]);
+        hdr.extend(std::iter::repeat_n(0x00u8, 63));
+        // SOF0 8x8 1 component
+        hdr.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        // Minimal DHTs (DC 0 and AC 0)
+        for tc_th in [0x00u8, 0x10] {
+            hdr.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, tc_th, 1]);
+            hdr.extend(std::iter::repeat_n(0x00u8, 15));
+            hdr.push(0x00);
+        }
+        // SOS
+        hdr.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        hdr
+    }
+
+    fn assert_all_modes_reject(pjg: &[u8]) {
+        let modes = [
+            CodecOptions::default(),
+            CodecOptions {
+                error_tolerance: ErrorTolerance::Permissive,
+                ..CodecOptions::default()
+            },
+            CodecOptions {
+                discard_meta: true,
+                ..CodecOptions::default()
+            },
+            CodecOptions {
+                discard_meta: true,
+                error_tolerance: ErrorTolerance::Permissive,
+                ..CodecOptions::default()
+            },
+        ];
+        for opts in &modes {
+            assert!(convert(pjg, opts).is_err(), "expected error for {opts:?}");
+        }
+    }
+
+    #[test]
+    fn pjg_crafted_adversarial_bombs_reject_cleanly() {
+        // 1. 65535x65535 SOF0 4-cmp H=4,V=4 OOM/dimension bomb inside valid arithmetic header
+        let mut hdr_oom = Vec::new();
+        hdr_oom.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00, 0x10]);
+        hdr_oom.extend(std::iter::repeat_n(0x00u8, 63));
+        hdr_oom.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x14, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0x04, 0x01, 0x44, 0x00, 0x02,
+            0x44, 0x00, 0x03, 0x44, 0x00, 0x04, 0x44, 0x00,
+        ]);
+        hdr_oom.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        let pjg_oom = build_crafted_pjg(&hdr_oom, 0, None);
+        assert_all_modes_reject(&pjg_oom);
+
+        // 2. Highly compressible 200k zero hdrdata expands ~1000x yet still rejects cleanly
+        let hdr_bomb = vec![0x00u8; 200_000];
+        let pjg_hdr_bomb = build_crafted_pjg(&hdr_bomb, 0, None);
+        assert!(pjg_hdr_bomb.len() < 512, "got {} bytes", pjg_hdr_bomb.len());
+        assert_all_modes_reject(&pjg_hdr_bomb);
+
+        // 3. rst_err expansion bomb exceeding K_MAX_RST_ERR_BYTES (65_536)
+        let valid_hdr = minimal_valid_pjg_header();
+        let rst_bomb = vec![0x00u8; K_MAX_RST_ERR_BYTES + 1024];
+        let pjg_rst_bomb = build_crafted_pjg(&valid_hdr, 1, Some(&rst_bomb));
+        assert_all_modes_reject(&pjg_rst_bomb);
+
+        // 4. Corrupt DHT unoptimize patterns: bad std_tbl index >= 4 and truncated std_tbl slice
+        let mut hdr_bad_idx = vec![0xFF, 0xC4, 0x00, 0x15, 0x00, 0x05, 0x04];
+        hdr_bad_idx.extend(std::iter::repeat_n(0x00u8, 16));
+        assert_all_modes_reject(&build_crafted_pjg(&hdr_bad_idx, 0, None));
+
+        let mut hdr_trunc_std = vec![0xFF, 0xC4, 0x00, 0x16, 0x00, 0x05, 0x00];
+        hdr_trunc_std.extend(std::iter::repeat_n(0x00u8, 17));
+        assert_all_modes_reject(&build_crafted_pjg(&hdr_trunc_std, 0, None));
+
+        let hdr_short_dht = vec![0xFF, 0xC4, 0x00, 0x05, 0x00, 0x05, 0x00];
+        assert_all_modes_reject(&build_crafted_pjg(&hdr_short_dht, 0, None));
+    }
 }

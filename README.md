@@ -98,6 +98,9 @@ PACKJPG_CPP_DIR=/path/to/packJPG cargo test -p packjpg-cpp-oracle --release
 # 3. Run deterministic differential mutation fuzz smoke (debug + release)
 PACKJPG_CPP_DIR=/path/to/packJPG cargo run -p packjpg-cpp-oracle --example diff_fuzz_smoke -- 5000
 PACKJPG_CPP_DIR=/path/to/packJPG cargo run -p packjpg-cpp-oracle --example diff_fuzz_smoke --release -- 5500
+
+# 4. Run multi-mode deep differential fuzzing (truncation, adversarial, structural JPG/PJG, mutations)
+PACKJPG_CPP_DIR=/path/to/packJPG cargo run -p packjpg-cpp-oracle --example diff_fuzz_deep --release -- --mode all
 ```
 
 ---
@@ -132,6 +135,7 @@ Pushing a `v*` tag triggers [`.github/workflows/release.yml`](./.github/workflow
 - **Diversified corpus (`scripts/gen_equiv_corpus.py`):** 363/363 images (`254` valid, `5` permissive-only, `104` negative) achieve 100% accept/reject agreement, byte-identical `.pjg` output, bidirectional `discard_meta` parity, permissive (`err_tol=2`) parity, and 4-way cross-decode parity (`rust(rust_pjg) == cpp(rust_pjg) == rust(cpp_pjg) == cpp(cpp_pjg) == jpg`).
 - **Custom settings grid:** 100/100 `(nois_trs, segm_cnt)` combinations across grayscale, YCbCr 4:2:0, CMYK, and progressive JPEGs match C++ v2.5n byte-for-byte.
 - **Deterministic differential fuzzing (`diff_fuzz_smoke`):** 5,000 debug mutations (`overflow-checks` + `debug_assert!` enabled) and 5,500 release mutations passed with **0 mismatches** and **0 panics**.
+- **Deep differential fuzzing (`diff_fuzz_deep`):** 12,447 debug cases (`overflow-checks` + `debug_assert!`) and 105,447 release cases across exhaustive truncation, adversarial payloads, structural JPEG/PJG fuzzing, and mutation fuzzing passed with **0 mismatches** and **0 panics**.
 - **WebAssembly differential parity (`verify_wasm_equiv.mjs`):** 102/102 corpus, synthetic (`4096×2560`), permissive, and negative inputs match the Emscripten C++ `.wasm` baseline byte-for-byte.
 
 ### Native Benchmarks (Rust `--release` vs. C++ `-O3` via `bench_native`)
@@ -149,7 +153,7 @@ Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **R
 
 | Implementation | `packjpg.wasm` (raw / gz / br) | `packjpg.js` (raw / gz / br) | Total Brotli |
 | --- | --- | --- | ---: |
-| Rust `wasm-bindgen` (`+simd128`, `wasm-opt -Os`) | 190,574 / 78,061 / 62,422 B | 8,017 / 2,015 / 1,800 B | 64,222 B |
+| Rust `wasm-bindgen` (`+simd128`, `wasm-opt -Os`) | 191,029 / 78,199 / 62,465 B | 8,017 / 2,015 / 1,800 B | 64,265 B |
 | Emscripten C++ (`-O3 -flto`) | 183,442 / 56,391 / 45,059 B | 8,959 / 3,238 / 2,924 B | 47,983 B |
 
 | Case | Rust C (ms) | Em C (ms) | Rust D (ms) | Em D (ms) | Rust Peak Heap | Em Peak Heap |

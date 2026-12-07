@@ -767,4 +767,117 @@ mod tests {
             assert_eq!(br32.read(bits as i32), val & mask);
         }
     }
+
+    #[test]
+    fn bitreader_ensure_25_and_unchecked_nz_boundaries() {
+        // Buffers of length 0..=20 with 0xFF 0x00 stuffing and embedded markers
+        let base_patterns: &[Vec<u8>] = &[
+            vec![0xFF, 0x00, 0xAA, 0xFF, 0x00, 0x55, 0xFF, 0xD0, 0xFF, 0x00, 0xFF, 0xD9],
+            vec![0x12, 0xFF, 0x00, 0x34, 0xFF, 0x00, 0x56, 0xFF, 0x00, 0x78, 0x9A, 0xBC],
+            vec![0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x11, 0x22],
+        ];
+        for pat in base_patterns {
+            for len in 0..=20usize {
+                let mut data = Vec::with_capacity(len);
+                while data.len() < len {
+                    let take = (len - data.len()).min(pat.len());
+                    data.extend_from_slice(&pat[..take]);
+                }
+
+                let mut br_fast = BitReader::new(&data);
+                let mut br_ref = BitReader::new(&data);
+                for step in 0..24usize {
+                    let k_len = ((step * 3) % 9) + 1;
+                    let k_val = ((step % 15) + 1) as u32;
+                    if br_fast.ensure_bits_25() {
+                        let peek9 = br_fast.peek_9_unchecked();
+                        assert_eq!(peek9, (br_ref.read(9) as usize), "peek9 len={len} step={step}");
+                        br_ref.rewind_bits(9);
+
+                        let ref_sym = br_ref.read(k_len as i32);
+                        br_fast.consume_bits(k_len as u32);
+                        let fast_val = br_fast.read_unchecked_nz(k_val);
+                        let ref_val = br_ref.read(k_val as i32);
+                        assert_eq!(fast_val, ref_val, "val len={len} step={step}");
+                        let _ = ref_sym;
+                    } else {
+                        // Fall back to standard read for remaining tail
+                        let a = br_fast.read(k_val as i32);
+                        let b = br_ref.read(k_val as i32);
+                        assert_eq!(a, b, "tail len={len} step={step}");
+                    }
+                    assert_eq!(br_fast.getpos(), br_ref.getpos(), "pos len={len} step={step}");
+                    assert_eq!(br_fast.getbitp(), br_ref.getbitp(), "bitp len={len} step={step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bitwriter_write_u32_clean_exhaustive_edges() {
+        for init_used in 0u32..64 {
+            for num_bits in 1u32..=32 {
+                let val_mask = if num_bits == 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << num_bits) - 1
+                };
+                let seed_val = 0xA55A_1234u32.rotate_left(init_used + num_bits);
+                let val = seed_val & val_mask;
+                let pre_mask = if init_used >= 32 { u32::MAX } else { (1u32 << init_used) - 1 };
+
+                let mut bw_clean = BitWriter::new(1, 64);
+                let mut bw_ref = BitWriter::new(1, 64);
+                if init_used > 0 {
+                    let hi_cnt = init_used.min(32);
+                    let hi_val = 0xD3B1_77C5u32 & if hi_cnt == 32 { u32::MAX } else { (1u32 << hi_cnt) - 1 };
+                    assert!(bw_clean.write_u32(hi_val, hi_cnt));
+                    assert!(bw_ref.write_u32(hi_val, hi_cnt));
+                    if init_used > 32 {
+                        let lo_cnt = init_used - 32;
+                        let lo_val = 0x5E31_992Au32 & ((1u32 << lo_cnt) - 1);
+                        assert!(bw_clean.write_u32(lo_val, lo_cnt));
+                        assert!(bw_ref.write_u32(lo_val, lo_cnt));
+                    }
+                }
+                assert!(bw_clean.write_u32_clean(val, num_bits));
+                assert!(bw_ref.write_u32(val, num_bits));
+                assert!(bw_clean.pad());
+                assert!(bw_ref.pad());
+
+                let bytes_clean = bw_clean.into_bytes().unwrap();
+                let bytes_ref = bw_ref.into_bytes().unwrap();
+                assert_eq!(bytes_clean, bytes_ref, "init_used={init_used} num_bits={num_bits}");
+
+                let mut br = BitReader::new(&bytes_clean);
+                if init_used > 0 {
+                    let hi_cnt = init_used.min(32);
+                    let _ = br.read(hi_cnt as i32);
+                    if init_used > 32 {
+                        let _ = br.read((init_used - 32) as i32);
+                    }
+                }
+                assert_eq!(
+                    br.read(num_bits as i32),
+                    val,
+                    "roundtrip init_used={init_used} num_bits={num_bits}"
+                );
+                let _ = pre_mask;
+            }
+        }
+
+        // Exact max_bytes overflow boundary
+        let mut bw_small = BitWriter::new(0, 8);
+        assert!(bw_small.write_u32_clean(0xAAAA_BBBB, 32));
+        assert!(bw_small.write_u32_clean(0xCCCC_DDDD, 32)); // exactly 64 bits -> pushes first u64 word on flush or overflow? pushes immediately at new_used == 64!
+        assert!(bw_small.pad());
+        assert_eq!(bw_small.num_bytes_written(), 8);
+
+        let mut bw_over = BitWriter::new(0, 8);
+        assert!(bw_over.write_u32_clean(0xAAAA_BBBB, 32));
+        assert!(bw_over.write_u32_clean(0xCCCC_DDDD, 32));
+        assert!(bw_over.write_u32_clean(1, 1)); // defers until pad or overflow
+        assert!(!bw_over.pad());
+        assert!(bw_over.overflowed());
+    }
 }
