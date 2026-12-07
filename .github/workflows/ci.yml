@@ -99,10 +99,10 @@ jobs:
       - name: Differential fuzz smoke (debug, 1000 mutations)
         run: cargo run -p packjpg-cpp-oracle --example diff_fuzz_smoke -- 1000
 
-      - name: Deep differential fuzzing (release: truncate, adversarial, structural, mutate)
+      - name: "Deep differential fuzzing (release: truncate, adversarial, structural, mutate)"
         run: cargo run -p packjpg-cpp-oracle --example diff_fuzz_deep --release -- --mode all --struct-jpg 2000 --struct-pjg 2000 --mutate 4000
 
-      - name: Deep differential fuzzing (debug overflow/assert checks: adversarial & structural)
+      - name: "Deep differential fuzzing (debug overflow/assert checks: adversarial & structural)"
         run: |
           cargo run -p packjpg-cpp-oracle --example diff_fuzz_deep -- --mode adversarial
           cargo run -p packjpg-cpp-oracle --example diff_fuzz_deep -- --mode struct-jpg --struct-jpg 300
