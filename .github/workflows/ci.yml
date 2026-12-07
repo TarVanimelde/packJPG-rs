@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check:
+    name: Rust Tests, Clippy & Safety Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify #![forbid(unsafe_code)], zero unsafe, and zero runtime deps
+        run: |
+          set -euo pipefail
+          head -n 1 crates/packjpg/src/lib.rs | grep -qxF '#![forbid(unsafe_code)]'
+          if grep -rnE '\bunsafe\b' crates/packjpg/src/; then
+            echo "Unexpected unsafe keyword in crates/packjpg/src/" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import tomllib
+          with open("crates/packjpg/Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          deps = cargo.get("dependencies", {})
+          assert not deps, f"Unexpected runtime dependencies in crates/packjpg: {deps}"
+          print("Verified zero runtime dependencies in crates/packjpg/Cargo.toml")
+          PY
+
+      - name: Clippy
+        run: cargo clippy --workspace --exclude packjpg-cpp-oracle --all-targets -- -D warnings
+
+      - name: Test (debug)
+        run: cargo test --workspace --exclude packjpg-cpp-oracle
+
+      - name: Test (release)
+        run: cargo test --workspace --exclude packjpg-cpp-oracle --release
+
+  cpp-oracle:
+    name: C++ v2.5n Differential Parity & Fuzz Smoke
+    runs-on: ubuntu-latest
+    env:
+      PACKJPG_CPP_DIR: ${{ github.workspace }}/.ci-deps/packJPG
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: TarVanimelde/packJPG
+          path: .ci-deps/packJPG
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install JPEG corpus generator dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjpeg-turbo-progs python3-pil
+
+      - name: Generate diversified equivalency corpus
+        run: python3 scripts/gen_equiv_corpus.py
+
+      - name: Clippy (cpp-oracle)
+        run: cargo clippy -p packjpg-cpp-oracle --all-targets -- -D warnings
+
+      - name: Differential test suite vs C++ v2.5n
+        run: cargo test -p packjpg-cpp-oracle --release
+
+      - name: Differential fuzz smoke (release, 2000 mutations)
+        run: cargo run -p packjpg-cpp-oracle --example diff_fuzz_smoke --release -- 2000
+
+      - name: Differential fuzz smoke (debug, 1000 mutations)
+        run: cargo run -p packjpg-cpp-oracle --example diff_fuzz_smoke -- 1000
+
+  wasm:
+    name: WebAssembly Build, Size Budget & Demo Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: TarVanimelde/packjpg-wasm-demo
+          path: .ci-deps/packjpg-wasm-demo
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pinned wasm-bindgen-cli 0.2.130 and Binaryen version_134.a
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/binaryen" /tmp/wb
+
+          curl -fsSL -o /tmp/wb/wb.tar.gz \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL -o /tmp/wb/wb.sha256 \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz.sha256sum"
+          test "$(awk '{print $1}' /tmp/wb/wb.sha256)" = "$(sha256sum /tmp/wb/wb.tar.gz | awk '{print $1}')"
+          tar -xzf /tmp/wb/wb.tar.gz -C /tmp/wb
+          install -m 0755 /tmp/wb/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen "$HOME/.local/bin/wasm-bindgen"
+
+          curl -fsSL -o "$HOME/.local/binaryen/bin.tar.gz" \
+            "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz"
+          curl -fsSL -o "$HOME/.local/binaryen/bin.sha256" \
+            "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz.sha256"
+          test "$(awk '{print $1}' "$HOME/.local/binaryen/bin.sha256")" = "$(sha256sum "$HOME/.local/binaryen/bin.tar.gz" | awk '{print $1}')"
+          tar -xzf "$HOME/.local/binaryen/bin.tar.gz" -C "$HOME/.local/binaryen"
+          ln -sf "$HOME/.local/binaryen/binaryen-version_134.a/bin/wasm-opt" "$HOME/.local/bin/wasm-opt"
+
+          rm -rf /tmp/wb "$HOME/.local/binaryen/bin.tar.gz" "$HOME/.local/binaryen/bin.sha256"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build WASM and enforce size + section budget
+        run: |
+          set -euo pipefail
+          build_out="$(bash scripts/build-wasm.sh | tee /dev/stderr)"
+          grep -q "wasm-opt (wasm-opt version 134, -Os) applied successfully" <<<"$build_out"
+          wasm_bytes=$(wc -c < target/wasm-pkg/packjpg.wasm)
+          echo "packjpg.wasm size: ${wasm_bytes} bytes"
+          test "${wasm_bytes}" -le 200000
+          python3 - <<'PY'
+          data = open("target/wasm-pkg/packjpg.wasm", "rb").read()
+          i = 8
+          while i < len(data):
+              sec = data[i]; i += 1
+              size = 0; shift = 0
+              while True:
+                  b = data[i]; i += 1
+                  size |= (b & 0x7f) << shift
+                  if not (b & 0x80): break
+                  shift += 7
+              if sec == 0:
+                  j = i; nlen = 0; sh = 0
+                  while True:
+                      b = data[j]; j += 1
+                      nlen |= (b & 0x7f) << sh
+                      if not (b & 0x80): break
+                      sh += 7
+                  cname = data[j:j+nlen].decode("utf-8", "replace")
+                  assert cname != "name", f"unexpected custom(name) section in packjpg.wasm"
+              i += size
+          print("Verified no custom(name) section in packjpg.wasm")
+          PY
+
+      - name: Run packjpg-wasm-demo verification suite against fresh WASM build
+        run: |
+          set -euo pipefail
+          cp target/wasm-pkg/packjpg.js target/wasm-pkg/packjpg.wasm .ci-deps/packjpg-wasm-demo/
+          npm --prefix .ci-deps/packjpg-wasm-demo test

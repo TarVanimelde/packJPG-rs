@@ -121,16 +121,16 @@ Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **R
 
 | Implementation | `packjpg.wasm` (raw / gz / br) | `packjpg.js` (raw / gz / br) | Total Brotli |
 | --- | --- | --- | ---: |
-| Rust `wasm-bindgen` (`+simd128`) | 228,452 / 80,158 / 63,962 B | 8,017 / 2,015 / 1,800 B | 65,762 B |
+| Rust `wasm-bindgen` (`+simd128`, `wasm-opt -Os`) | 189,599 / 77,015 / 61,129 B | 8,017 / 2,015 / 1,800 B | 62,929 B |
 | Emscripten C++ (`-O3 -flto`) | 183,442 / 56,391 / 45,059 B | 8,959 / 3,238 / 2,924 B | 47,983 B |
 
 | Case | Rust C (ms) | Em C (ms) | Rust D (ms) | Em D (ms) | Rust Peak Heap | Em Peak Heap |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `thumb_64x64_base` | 1.09 | 1.47 | 1.03 | 1.36 | 1.19 MiB | 16.00 MiB |
-| `web_1024x768_base` | 87.25 | 137.08 | 82.03 | 149.58 | 4.75 MiB | 16.00 MiB |
-| `prog_1280x960_420` | 161.21 | 235.20 | 159.51 | 255.26 | 6.44 MiB | 16.00 MiB |
-| `photo_2048x1536_444` | 954.60 | 1,522.48 | 917.55 | 1,651.71 | 32.31 MiB | 40.00 MiB |
-| `synthetic_4096x2560` | 49.49 | 65.02 | 62.57 | 103.40 | 27.25 MiB | 27.75 MiB |
+| `thumb_64x64_base` | 1.15 | 2.11 | 1.11 | 2.17 | 1.19 MiB | 16.00 MiB |
+| `web_1024x768_base` | 83.00 | 140.34 | 78.72 | 144.04 | 4.75 MiB | 16.00 MiB |
+| `prog_1280x960_420` | 160.91 | 237.94 | 159.45 | 262.60 | 6.44 MiB | 16.00 MiB |
+| `photo_2048x1536_444` | 914.16 | 1,567.17 | 854.28 | 1,600.74 | 32.31 MiB | 40.00 MiB |
+| `synthetic_4096x2560` | 47.94 | 69.72 | 66.89 | 104.09 | 27.25 MiB | 27.75 MiB |
 
 ---
 

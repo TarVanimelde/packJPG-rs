@@ -23,22 +23,42 @@ RAW_WASM="${OUT_DIR}/packjpg_bg.wasm"
 FINAL_WASM="${OUT_DIR}/packjpg.wasm"
 OPT_WASM="${OUT_DIR}/packjpg.opt.wasm"
 
-if command -v wasm-opt >/dev/null 2>&1; then
-  if wasm-opt -O3 \
+WASM_OPT_BIN="${WASM_OPT:-}"
+if [[ -z "${WASM_OPT_BIN}" ]]; then
+  if [[ -x "${HOME}/.local/bin/wasm-opt" ]]; then
+    WASM_OPT_BIN="${HOME}/.local/bin/wasm-opt"
+  else
+    WASM_OPT_BIN="$(command -v wasm-opt || true)"
+  fi
+fi
+WASM_OPT_FLAGS="${WASM_OPT_FLAGS:--Os}"
+
+if [[ -n "${WASM_OPT_BIN}" ]]; then
+  WASM_OPT_VER_RAW="$("${WASM_OPT_BIN}" --version 2>&1 | head -n1 || true)"
+  WASM_OPT_VER_NUM="$(printf '%s' "${WASM_OPT_VER_RAW}" | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p')"
+  if "${WASM_OPT_BIN}" ${WASM_OPT_FLAGS} \
+    --strip-debug \
+    --strip-producers \
     --enable-reference-types \
     --enable-bulk-memory \
+    --enable-bulk-memory-opt \
     --enable-sign-ext \
     --enable-nontrapping-float-to-int \
     --enable-mutable-globals \
     --enable-multivalue \
     --enable-simd \
-    "${RAW_WASM}" -o "${OPT_WASM}" 2>/dev/null; then
+    --enable-call-indirect-overlong \
+    "${RAW_WASM}" -o "${OPT_WASM}"; then
     mv "${OPT_WASM}" "${FINAL_WASM}"
-    echo "wasm-opt applied successfully: ${FINAL_WASM} ($(wc -c < "${FINAL_WASM}") bytes)"
+    echo "wasm-opt (${WASM_OPT_VER_RAW}, ${WASM_OPT_FLAGS}) applied successfully: ${FINAL_WASM} ($(wc -c < "${FINAL_WASM}") bytes)"
+  elif [[ -n "${WASM_OPT_VER_NUM}" && "${WASM_OPT_VER_NUM}" -ge 120 ]]; then
+    rm -f "${OPT_WASM}"
+    echo "Error: ${WASM_OPT_BIN} (${WASM_OPT_VER_RAW}) failed to optimize ${RAW_WASM}" >&2
+    exit 1
   else
     rm -f "${OPT_WASM}"
     cp "${RAW_WASM}" "${FINAL_WASM}"
-    echo "Notice: installed wasm-opt ($(wasm-opt --version 2>&1 | head -n1)) could not process all wasm-bindgen features; kept un-opted wasm (${FINAL_WASM}, $(wc -c < "${FINAL_WASM}") bytes)."
+    echo "Notice: installed wasm-opt (${WASM_OPT_VER_RAW}) could not process all wasm-bindgen features; kept un-opted wasm (${FINAL_WASM}, $(wc -c < "${FINAL_WASM}") bytes)."
   fi
 else
   cp "${RAW_WASM}" "${FINAL_WASM}"

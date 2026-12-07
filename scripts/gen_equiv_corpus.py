@@ -23,7 +23,8 @@ OUT_ROOT = REPO_ROOT / "target" / "equiv_corpus"
 VALID_DIR = OUT_ROOT / "valid"
 QUIRKY_DIR = OUT_ROOT / "permissive_only"
 NEGATIVE_DIR = OUT_ROOT / "negative"
-SAMPLE_ZIP = Path("/home/antigravity/TarVanimelde/packJPG/docs/sample_images.zip")
+CPP_DIR = Path(os.environ.get("PACKJPG_CPP_DIR", str(REPO_ROOT.parent / "packJPG")))
+SAMPLE_ZIP = CPP_DIR / "docs" / "sample_images.zip"
 
 # Standard JPEG Chapter K.3 tables (lengths + symbols)
 STD_DC_LUM = bytes.fromhex(
