@@ -3,8 +3,7 @@ use crate::context::{CodecContext, CodecOptions, PJG_MAGIC};
 use crate::error::{CodecError, Format, StageId, WarningState};
 use crate::jpeg_codec::{decode_jpeg, merge_jpeg, read_jpeg, recode_jpeg};
 use crate::pjg_codec::{
-    adapt_icos, calc_zdst_lists, check_value_range, pack_pjg, predict_dc, unpack_pjg,
-    unpredict_dc,
+    adapt_icos, check_range_and_build_zdst, pack_pjg, predict_dc, unpack_pjg, unpredict_dc,
 };
 
 #[inline]
@@ -56,12 +55,11 @@ pub fn run_compress_pipeline(
     )?;
     check_stage_abort(warnings, ctx)?;
 
-    check_value_range(&ctx.geom, &ctx.coeffs)?;
+    check_range_and_build_zdst(&ctx.geom, &mut ctx.coeffs)?;
     check_stage_abort(warnings, ctx)?;
 
     adapt_icos(&ctx.geom, &mut ctx.idct);
     predict_dc(&ctx.geom, &ctx.idct, &mut ctx.coeffs);
-    calc_zdst_lists(&ctx.geom, &mut ctx.coeffs);
 
     let mut out = Vec::new();
     pack_pjg(&mut ctx.bufs, &ctx.geom, &mut ctx.coeffs, &ctx.settings, &mut out)?;

@@ -152,11 +152,11 @@ pub fn jpg_build_huffcodes(
 
 #[inline(always)]
 pub fn jpg_next_huffcode(huffr: &mut BitReader<'_>, ctree: &HuffTree) -> i32 {
-    if let Some(peek) = huffr.try_peek_9_fast() {
+    if let Some(peek) = huffr.try_peek_9_fast_refill() {
         let peek = peek as usize;
         let len = ctree.lut_len[peek];
         if len > 0 {
-            huffr.consume_fast(u32::from(len));
+            huffr.consume_bits(u32::from(len));
             return i32::from(ctree.lut_sym[peek]);
         }
     }
@@ -173,6 +173,72 @@ pub fn jpg_next_huffcode(huffr: &mut BitReader<'_>, ctree: &HuffTree) -> i32 {
         }
     }
     (node as i32) - 512
+}
+
+struct BlockTile {
+    data: Box<[[i16; 64]; 32]>,
+    base: usize,
+    len: usize,
+}
+
+impl BlockTile {
+    fn new() -> Self {
+        Self {
+            data: vec![[0i16; 64]; 32].into_boxed_slice().try_into().unwrap(),
+            base: 0,
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn reset(&mut self) {
+        self.base = 0;
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    fn get_block(
+        &mut self,
+        flat: &[i16],
+        bc: usize,
+        dpos: usize,
+        from: usize,
+        to: usize,
+        sal: u8,
+    ) -> &[i16; 64] {
+        let off = dpos.wrapping_sub(self.base);
+        if off >= self.len {
+            self.refill(flat, bc, dpos, from, to, sal);
+        }
+        &self.data[dpos & 31]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self, flat: &[i16], bc: usize, dpos: usize, from: usize, to: usize, sal: u8) {
+        let base = dpos & !31;
+        let len = 32.min(bc - base);
+        self.base = base;
+        self.len = len;
+        if sal == 0 {
+            for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
+                let bpos = from + rel;
+                let src = &band[base..base + len];
+                for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
+                    dst[bpos] = v;
+                }
+            }
+        } else {
+            let p = u32::from(sal);
+            for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
+                let bpos = from + rel;
+                let src = &band[base..base + len];
+                for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
+                    dst[bpos] = fdiv2(i32::from(v), p) as i16;
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -563,8 +629,7 @@ fn jpg_decode_ac_prg_sa(
                     0i16
                 } else if r == 1 {
                     *trailing_zrl = false;
-                    let n = huffr.read(1);
-                    if n == 0 { -1 } else { 1 }
+                    if huffr.read_bit() == 0 { -1 } else { 1 }
                 } else {
                     return -1;
                 };
@@ -578,7 +643,7 @@ fn jpg_decode_ac_prg_sa(
                             break;
                         }
                     } else {
-                        let n = huffr.read(1) as i16;
+                        let n = i16::from(huffr.read_bit());
                         block[bpos] = if block[bpos] > 0 { n } else { -n };
                     }
                     if bpos >= to {
@@ -599,7 +664,7 @@ fn jpg_decode_ac_prg_sa(
     if *eobrun > 0 {
         for slot in &mut block[bpos..=to] {
             if *slot != 0 {
-                let n = huffr.read(1) as i16;
+                let n = i16::from(huffr.read_bit());
                 *slot = if *slot > 0 { n } else { -n };
             }
         }
@@ -660,8 +725,11 @@ fn jpg_encode_ac_prg_sa(
             }
             z = 0;
         } else {
-            if storw.try_reserve(1).is_err() {
-                return -1;
+            if storw.len() == storw.capacity() {
+                let grow = storw.capacity().max(256);
+                if storw.try_reserve(grow).is_err() {
+                    return -1;
+                }
             }
             storw.push((val & 1) as u8);
         }
@@ -669,8 +737,11 @@ fn jpg_encode_ac_prg_sa(
 
     for &val in &block[eob..=to] {
         if val != 0 {
-            if storw.try_reserve(1).is_err() {
-                return -1;
+            if storw.len() == storw.capacity() {
+                let grow = storw.capacity().max(256);
+                if storw.try_reserve(grow).is_err() {
+                    return -1;
+                }
             }
             storw.push((val & 1) as u8);
         }
@@ -696,7 +767,7 @@ fn jpg_encode_ac_prg_sa(
 fn jpg_decode_eobrun_sa(huffr: &mut BitReader<'_>, block: &mut [i16; 64], from: usize, to: usize) {
     for slot in &mut block[from..=to] {
         if *slot != 0 {
-            let n = huffr.read(1) as i16;
+            let n = i16::from(huffr.read_bit());
             *slot = if *slot > 0 { n } else { -n };
         }
     }
@@ -1293,15 +1364,15 @@ pub fn jpg_setup_imginfo(
 
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
-        for slot in &mut coeffs.colldata[cmp] {
-            *slot = try_zeroed_vec(bc)?;
-        }
+        let total = bc.checked_mul(64).ok_or(CodecError::OutOfMemory)?;
+        coeffs.colldata[cmp] = try_zeroed_vec(total)?;
         coeffs.zdstdata[cmp] = try_zeroed_vec(bc)?;
         coeffs.eobxhigh[cmp] = try_zeroed_vec(bc)?;
         coeffs.eobyhigh[cmp] = try_zeroed_vec(bc)?;
         coeffs.zdstxlow[cmp] = try_zeroed_vec(bc)?;
         coeffs.zdstylow[cmp] = try_zeroed_vec(bc)?;
     }
+    coeffs.zdist_valid = false;
 
     if settings.auto_set {
         settings.segm_cnt = [10; 4];
@@ -1779,6 +1850,7 @@ pub fn decode_jpeg(
 
     let mut hpos = 0usize;
     let mut block = [0i16; 64];
+    let mut tile = BlockTile::new();
 
     loop {
         let mut seg_type = 0x00u8;
@@ -1821,6 +1893,7 @@ pub fn decode_jpeg(
 
         let scan_start_byte = bufs.scnp.get(bufs.scnc).copied().unwrap_or(0);
         let scan_rst_base = decoded_rstp.len();
+        tile.reset();
 
         loop {
             let mut lastdc = [0i32; 4];
@@ -1832,6 +1905,12 @@ pub fn decode_jpeg(
             if scan.cs_cmpc > 1 {
                 match geom.jpegtype {
                     JpegType::Sequential => {
+                        let bcs = [
+                            geom.cmpnfo[0].bc,
+                            geom.cmpnfo[1].bc,
+                            geom.cmpnfo[2].bc,
+                            geom.cmpnfo[3].bc,
+                        ];
                         while sta == 0 {
                             let dci = geom.cmpnfo[cmp].huffdc;
                             let aci = geom.cmpnfo[cmp].huffac;
@@ -1857,8 +1936,9 @@ pub fn decode_jpeg(
                             };
                             block[0] = dc;
                             lastdc[cmp] = i32::from(dc);
+                            let bc = bcs[cmp];
                             for bpos in 0..(eob as usize) {
-                                coeffs.colldata[cmp][bpos][dpos] = block[bpos];
+                                coeffs.colldata[cmp][bpos * bc + dpos] = block[bpos];
                             }
                             sta = jpg_next_mcupos(
                                 geom, scan, &mut mcu, &mut cmp, &mut csc, &mut sub, &mut dpos,
@@ -1897,7 +1977,7 @@ pub fn decode_jpeg(
                                 sta = -1;
                                 break;
                             };
-                            coeffs.colldata[cmp][0][dpos] = dc_scaled;
+                            coeffs.colldata[cmp][dpos] = dc_scaled;
                             lastdc[cmp] = i32::from(dc_unscaled);
                             sta = jpg_next_mcupos(
                                 geom, scan, &mut mcu, &mut cmp, &mut csc, &mut sub, &mut dpos,
@@ -1919,14 +1999,14 @@ pub fn decode_jpeg(
                     }
                     JpegType::Progressive => {
                         while sta == 0 {
-                            let bit = huffr.read(1) as i32;
-                            let cur = i32::from(coeffs.colldata[cmp][0][dpos]);
+                            let bit = i32::from(huffr.read_bit());
+                            let cur = i32::from(coeffs.colldata[cmp][dpos]);
                             let Some(updated) = checked_short(cur + bit * (1i32 << scan.cs_sal))
                             else {
                                 sta = -1;
                                 break;
                             };
-                            coeffs.colldata[cmp][0][dpos] = updated;
+                            coeffs.colldata[cmp][dpos] = updated;
                             sta = jpg_next_mcupos(
                                 geom, scan, &mut mcu, &mut cmp, &mut csc, &mut sub, &mut dpos,
                                 &mut rstw,
@@ -1952,6 +2032,7 @@ pub fn decode_jpeg(
                     JpegType::Sequential => {
                         let dci = geom.cmpnfo[cmp].huffdc;
                         let aci = geom.cmpnfo[cmp].huffac;
+                        let bc = geom.cmpnfo[cmp].bc;
                         while sta == 0 {
                             let eob = jpg_decode_block_seq(
                                 &mut huffr,
@@ -1976,7 +2057,7 @@ pub fn decode_jpeg(
                             block[0] = dc;
                             lastdc[cmp] = i32::from(dc);
                             for bpos in 0..(eob as usize) {
-                                coeffs.colldata[cmp][bpos][dpos] = block[bpos];
+                                coeffs.colldata[cmp][bpos * bc + dpos] = block[bpos];
                             }
                             sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
                             if sta == 0 && huffr.peof() > max_peof {
@@ -2012,7 +2093,7 @@ pub fn decode_jpeg(
                                 sta = -1;
                                 break;
                             };
-                            coeffs.colldata[cmp][0][dpos] = dc_scaled;
+                            coeffs.colldata[cmp][dpos] = dc_scaled;
                             lastdc[cmp] = i32::from(dc_unscaled);
                             sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
                             if sta == 0 && huffr.peof() > max_peof {
@@ -2031,14 +2112,14 @@ pub fn decode_jpeg(
                     }
                     JpegType::Progressive if scan.cs_to == 0 => {
                         while sta == 0 {
-                            let bit = huffr.read(1) as i32;
-                            let cur = i32::from(coeffs.colldata[cmp][0][dpos]);
+                            let bit = i32::from(huffr.read_bit());
+                            let cur = i32::from(coeffs.colldata[cmp][dpos]);
                             let Some(updated) = checked_short(cur + bit * (1i32 << scan.cs_sal))
                             else {
                                 sta = -1;
                                 break;
                             };
-                            coeffs.colldata[cmp][0][dpos] = updated;
+                            coeffs.colldata[cmp][dpos] = updated;
                             sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
                             if sta == 0 && huffr.peof() > max_peof {
                                 return finish_truncated_decode(
@@ -2057,6 +2138,7 @@ pub fn decode_jpeg(
                     JpegType::Progressive if scan.cs_sah == 0 => {
                         let aci = geom.cmpnfo[cmp].huffac;
                         let max_eob = i32::from(huff.max_eobrun[1][aci]);
+                        let bc = geom.cmpnfo[cmp].bc;
                         while sta == 0 {
                             if eobrun == 0 {
                                 let eob = jpg_decode_ac_prg_fs(
@@ -2101,7 +2183,7 @@ pub fn decode_jpeg(
                                         sta = -1;
                                         break;
                                     };
-                                    coeffs.colldata[cmp][bpos][dpos] = scaled;
+                                    coeffs.colldata[cmp][bpos * bc + dpos] = scaled;
                                 }
                                 if sta == -1 {
                                     break;
@@ -2131,9 +2213,19 @@ pub fn decode_jpeg(
                     JpegType::Progressive => {
                         let aci = geom.cmpnfo[cmp].huffac;
                         let max_eob = i32::from(huff.max_eobrun[1][aci]);
+                        let bc = geom.cmpnfo[cmp].bc;
                         while sta == 0 {
-                            for bpos in scan.cs_from..=scan.cs_to {
-                                block[bpos] = coeffs.colldata[cmp][bpos][dpos];
+                            {
+                                let tile_blk = tile.get_block(
+                                    &coeffs.colldata[cmp],
+                                    bc,
+                                    dpos,
+                                    scan.cs_from,
+                                    scan.cs_to,
+                                    0,
+                                );
+                                block[scan.cs_from..=scan.cs_to]
+                                    .copy_from_slice(&tile_blk[scan.cs_from..=scan.cs_to]);
                             }
                             let eob = if eobrun == 0 {
                                 let mut trailing_zrl = false;
@@ -2183,14 +2275,17 @@ pub fn decode_jpeg(
                                 0
                             };
 
-                            for bpos in scan.cs_from..=scan.cs_to {
-                                let cur = i32::from(coeffs.colldata[cmp][bpos][dpos]);
-                                let delta = i32::from(block[bpos]) * (1i32 << scan.cs_sal);
-                                let Some(updated) = checked_short(cur + delta) else {
-                                    sta = -1;
-                                    break;
-                                };
-                                coeffs.colldata[cmp][bpos][dpos] = updated;
+                            for (off, &val) in block[scan.cs_from..=scan.cs_to].iter().enumerate() {
+                                let delta = i32::from(val) * (1i32 << scan.cs_sal);
+                                if delta != 0 {
+                                    let idx = (scan.cs_from + off) * bc + dpos;
+                                    let cur = i32::from(coeffs.colldata[cmp][idx]);
+                                    let Some(updated) = checked_short(cur + delta) else {
+                                        sta = -1;
+                                        break;
+                                    };
+                                    coeffs.colldata[cmp][idx] = updated;
+                                }
                             }
                             if sta == -1 {
                                 break;
@@ -2303,6 +2398,7 @@ pub fn recode_jpeg(
         return Err(CodecError::OutOfMemory);
     }
     let mut storw = Vec::<u8>::new();
+    let _ = storw.try_reserve(4096);
 
     bufs.scnc = 0;
     bufs.rstc = 0;
@@ -2311,7 +2407,8 @@ pub fn recode_jpeg(
     bufs.rstp.clear();
 
     let mut hpos = 0usize;
-    let mut block = [0i16; 64];
+    let mut tile = BlockTile::new();
+    let mut interleaved_tiles: Option<[Vec<BlockTile>; 4]> = None;
 
     loop {
         let mut seg_type = 0x00u8;
@@ -2370,6 +2467,14 @@ pub fn recode_jpeg(
         let mut dpos = 0usize;
 
         bufs.scnp[bufs.scnc] = huffw.num_bytes_written() as u32;
+        tile.reset();
+        if let Some(ref mut itiles) = interleaved_tiles {
+            for comp_tiles in itiles.iter_mut() {
+                for t in comp_tiles.iter_mut() {
+                    t.reset();
+                }
+            }
+        }
 
         loop {
             let mut lastdc = [0i32; 4];
@@ -2380,21 +2485,41 @@ pub fn recode_jpeg(
             if scan.cs_cmpc > 1 {
                 match geom.jpegtype {
                     JpegType::Sequential => {
-                        while sta == 0 {
-                            for bpos in 0..64 {
-                                block[bpos] = coeffs.colldata[cmp][bpos][dpos];
+                        let itiles = interleaved_tiles
+                            .get_or_insert_with(|| [Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+                        for &c in &scan.cs_cmp[..scan.cs_cmpc] {
+                            let need = geom.cmpnfo[c].v_samp.max(1);
+                            while itiles[c].len() < need {
+                                itiles[c].push(BlockTile::new());
                             }
-                            let cur_dc = i32::from(block[0]);
+                        }
+                        while sta == 0 {
+                            let ci = &geom.cmpnfo[cmp];
+                            let tiles = &mut itiles[cmp];
+                            let row_sub = if ci.v_samp > 1 {
+                                (sub / ci.h_samp.max(1)).min(tiles.len() - 1)
+                            } else {
+                                0
+                            };
+                            let tile_blk = tiles[row_sub].get_block(
+                                &coeffs.colldata[cmp],
+                                ci.bc,
+                                dpos,
+                                0,
+                                63,
+                                0,
+                            );
+                            let cur_dc = i32::from(tile_blk[0]);
                             let dc_diff = cur_dc - lastdc[cmp];
                             lastdc[cmp] = cur_dc;
-                            let dci = geom.cmpnfo[cmp].huffdc;
-                            let aci = geom.cmpnfo[cmp].huffac;
+                            let dci = ci.huffdc;
+                            let aci = ci.huffac;
                             let eob = jpg_encode_block_seq(
                                 &mut huffw,
                                 &huff.codes[0][dci],
                                 &huff.codes[1][aci],
                                 dc_diff,
-                                &block,
+                                tile_blk,
                             );
                             if eob < 0 {
                                 sta = -1;
@@ -2408,7 +2533,7 @@ pub fn recode_jpeg(
                     }
                     JpegType::Progressive if scan.cs_sah == 0 => {
                         while sta == 0 {
-                            let tmp = i32::from(coeffs.colldata[cmp][0][dpos]) >> scan.cs_sal;
+                            let tmp = i32::from(coeffs.colldata[cmp][dpos]) >> scan.cs_sal;
                             let dc_diff = tmp - lastdc[cmp];
                             lastdc[cmp] = tmp;
                             let dci = geom.cmpnfo[cmp].huffdc;
@@ -2424,8 +2549,9 @@ pub fn recode_jpeg(
                     }
                     JpegType::Progressive => {
                         while sta == 0 {
-                            let bit = bit_n_i16(coeffs.colldata[cmp][0][dpos], u32::from(scan.cs_sal));
-                            if !huffw.write_u16(u16::from(bit), 1) {
+                            let bit =
+                                bit_n_i16(coeffs.colldata[cmp][dpos], u32::from(scan.cs_sal));
+                            if !huffw.write_bit(bit) {
                                 sta = -1;
                             } else {
                                 sta = jpg_next_mcupos(
@@ -2442,11 +2568,11 @@ pub fn recode_jpeg(
                     JpegType::Sequential => {
                         let dci = geom.cmpnfo[cmp].huffdc;
                         let aci = geom.cmpnfo[cmp].huffac;
+                        let bc = geom.cmpnfo[cmp].bc;
                         while sta == 0 {
-                            for bpos in 0..64 {
-                                block[bpos] = coeffs.colldata[cmp][bpos][dpos];
-                            }
-                            let cur_dc = i32::from(block[0]);
+                            let tile_blk =
+                                tile.get_block(&coeffs.colldata[cmp], bc, dpos, 0, 63, 0);
+                            let cur_dc = i32::from(tile_blk[0]);
                             let dc_diff = cur_dc - lastdc[cmp];
                             lastdc[cmp] = cur_dc;
                             let eob = jpg_encode_block_seq(
@@ -2454,7 +2580,7 @@ pub fn recode_jpeg(
                                 &huff.codes[0][dci],
                                 &huff.codes[1][aci],
                                 dc_diff,
-                                &block,
+                                tile_blk,
                             );
                             if eob < 0 {
                                 sta = -1;
@@ -2466,7 +2592,7 @@ pub fn recode_jpeg(
                     JpegType::Progressive if scan.cs_to == 0 && scan.cs_sah == 0 => {
                         let dci = geom.cmpnfo[cmp].huffdc;
                         while sta == 0 {
-                            let tmp = i32::from(coeffs.colldata[cmp][0][dpos]) >> scan.cs_sal;
+                            let tmp = i32::from(coeffs.colldata[cmp][dpos]) >> scan.cs_sal;
                             let dc_diff = tmp - lastdc[cmp];
                             lastdc[cmp] = tmp;
                             if !jpg_encode_dc_prg_fs(&mut huffw, &huff.codes[0][dci], dc_diff) {
@@ -2478,8 +2604,9 @@ pub fn recode_jpeg(
                     }
                     JpegType::Progressive if scan.cs_to == 0 => {
                         while sta == 0 {
-                            let bit = bit_n_i16(coeffs.colldata[cmp][0][dpos], u32::from(scan.cs_sal));
-                            if !huffw.write_u16(u16::from(bit), 1) {
+                            let bit =
+                                bit_n_i16(coeffs.colldata[cmp][dpos], u32::from(scan.cs_sal));
+                            if !huffw.write_bit(bit) {
                                 sta = -1;
                             } else {
                                 sta = jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw);
@@ -2488,17 +2615,20 @@ pub fn recode_jpeg(
                     }
                     JpegType::Progressive if scan.cs_sah == 0 => {
                         let aci = geom.cmpnfo[cmp].huffac;
+                        let bc = geom.cmpnfo[cmp].bc;
                         while sta == 0 {
-                            for bpos in scan.cs_from..=scan.cs_to {
-                                block[bpos] = fdiv2(
-                                    i32::from(coeffs.colldata[cmp][bpos][dpos]),
-                                    u32::from(scan.cs_sal),
-                                ) as i16;
-                            }
+                            let tile_blk = tile.get_block(
+                                &coeffs.colldata[cmp],
+                                bc,
+                                dpos,
+                                scan.cs_from,
+                                scan.cs_to,
+                                scan.cs_sal,
+                            );
                             let eob = jpg_encode_ac_prg_fs(
                                 &mut huffw,
                                 &huff.codes[1][aci],
-                                &block,
+                                tile_blk,
                                 &mut eobrun,
                                 scan.cs_from,
                                 scan.cs_to,
@@ -2517,18 +2647,21 @@ pub fn recode_jpeg(
                     }
                     JpegType::Progressive => {
                         let aci = geom.cmpnfo[cmp].huffac;
+                        let bc = geom.cmpnfo[cmp].bc;
                         while sta == 0 {
-                            for bpos in scan.cs_from..=scan.cs_to {
-                                block[bpos] = fdiv2(
-                                    i32::from(coeffs.colldata[cmp][bpos][dpos]),
-                                    u32::from(scan.cs_sal),
-                                ) as i16;
-                            }
+                            let tile_blk = tile.get_block(
+                                &coeffs.colldata[cmp],
+                                bc,
+                                dpos,
+                                scan.cs_from,
+                                scan.cs_to,
+                                scan.cs_sal,
+                            );
                             let eob = jpg_encode_ac_prg_sa(
                                 &mut huffw,
                                 &mut storw,
                                 &huff.codes[1][aci],
-                                &block,
+                                tile_blk,
                                 &mut eobrun,
                                 scan.cs_from,
                                 scan.cs_to,

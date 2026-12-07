@@ -172,26 +172,51 @@ pub struct ScanParams {
 
 #[derive(Debug, Clone)]
 pub struct CoeffStorage {
-    pub colldata: [[Vec<i16>; 64]; 4],
+    pub colldata: [Vec<i16>; 4],
     pub zdstdata: [Vec<u8>; 4],
     pub eobxhigh: [Vec<u8>; 4],
     pub eobyhigh: [Vec<u8>; 4],
     pub zdstxlow: [Vec<u8>; 4],
     pub zdstylow: [Vec<u8>; 4],
     pub zsrtscan: [[u8; 64]; 4],
+    pub zdist: [[u32; 64]; 4],
+    pub zdist_valid: bool,
 }
 
 impl Default for CoeffStorage {
     fn default() -> Self {
         Self {
-            colldata: std::array::from_fn(|_| std::array::from_fn(|_| Vec::new())),
+            colldata: std::array::from_fn(|_| Vec::new()),
             zdstdata: std::array::from_fn(|_| Vec::new()),
             eobxhigh: std::array::from_fn(|_| Vec::new()),
             eobyhigh: std::array::from_fn(|_| Vec::new()),
             zdstxlow: std::array::from_fn(|_| Vec::new()),
             zdstylow: std::array::from_fn(|_| Vec::new()),
             zsrtscan: [[0; 64]; 4],
+            zdist: [[0; 64]; 4],
+            zdist_valid: false,
         }
+    }
+}
+
+impl CoeffStorage {
+    #[inline(always)]
+    pub fn band(&self, cmp: usize, bpos: usize, bc: usize) -> &[i16] {
+        let start = bpos * bc;
+        &self.colldata[cmp][start..start + bc]
+    }
+
+    #[inline(always)]
+    pub fn band_mut(&mut self, cmp: usize, bpos: usize, bc: usize) -> &mut [i16] {
+        let start = bpos * bc;
+        &mut self.colldata[cmp][start..start + bc]
+    }
+
+    #[inline(always)]
+    pub fn split_band_and_higher(&mut self, cmp: usize, bpos: usize, bc: usize) -> (&mut [i16], &[i16]) {
+        let split = (bpos + 1) * bc;
+        let (lo, hi) = self.colldata[cmp].split_at_mut(split);
+        (&mut lo[bpos * bc..], hi)
     }
 }
 

@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use crate::error::{CodecError, StageId};
 
 pub const CODER_USE_BITS: u32 = 31;
@@ -6,38 +8,99 @@ pub const CODER_LIMIT025: u32 = CODER_LIMIT100 / 4;
 pub const CODER_LIMIT050: u32 = (CODER_LIMIT100 / 4) * 2;
 pub const CODER_LIMIT075: u32 = (CODER_LIMIT100 / 4) * 3;
 pub const CODER_MAXSCALE: u32 = CODER_LIMIT025 - 1;
+const MASK100: u32 = CODER_LIMIT100 - 1;
 
 const NONE: u32 = u32::MAX;
 const K_IMPLICIT_EOF_ZERO_BITS: u64 = 3072;
+pub(crate) const RECIP_MAX: usize = 2048;
 
-#[cold]
-#[inline(never)]
-fn err_corrupted() -> CodecError {
-    CodecError::fatal(StageId::None, "corrupted arithmetic stream")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AriError {
+    OutOfMemory,
+    Corrupted,
+    UnexpectedEof,
+    InvalidInterval,
+    ScaleExceedsRange,
+    EncRange,
+    EncExcluded,
+    EncNullOrder,
+    InvalidModelSConfig,
+    InvalidModelBConfig,
 }
 
-#[cold]
-#[inline(never)]
-fn err_eof() -> CodecError {
-    CodecError::fatal(StageId::None, "unexpected end of arithmetic stream")
+impl From<AriError> for CodecError {
+    #[cold]
+    #[inline(never)]
+    fn from(err: AriError) -> Self {
+        match err {
+            AriError::OutOfMemory => CodecError::OutOfMemory,
+            AriError::Corrupted => CodecError::fatal(StageId::None, "corrupted arithmetic stream"),
+            AriError::UnexpectedEof => {
+                CodecError::fatal(StageId::None, "unexpected end of arithmetic stream")
+            }
+            AriError::InvalidInterval => {
+                CodecError::fatal(StageId::None, "invalid symbol interval in arithmetic encoder")
+            }
+            AriError::ScaleExceedsRange => {
+                CodecError::fatal(StageId::None, "symbol scale exceeds arithmetic encoder range")
+            }
+            AriError::EncRange => {
+                CodecError::fatal(StageId::None, "symbol out of range in arithmetic encoder")
+            }
+            AriError::EncExcluded => {
+                CodecError::fatal(StageId::None, "excluded symbol in arithmetic encoder")
+            }
+            AriError::EncNullOrder => {
+                CodecError::fatal(StageId::None, "cannot escape null order in arithmetic encoder")
+            }
+            AriError::InvalidModelSConfig => {
+                CodecError::fatal(StageId::None, "invalid model_s configuration")
+            }
+            AriError::InvalidModelBConfig => {
+                CodecError::fatal(StageId::None, "invalid model_b configuration")
+            }
+        }
+    }
 }
 
-#[cold]
-#[inline(never)]
-fn err_enc_range() -> CodecError {
-    CodecError::fatal(StageId::None, "symbol out of range in arithmetic encoder")
+pub(crate) struct RecipTable {
+    m: [u64; RECIP_MAX + 1],
+    s: [u8; RECIP_MAX + 1],
 }
 
-#[cold]
-#[inline(never)]
-fn err_enc_excluded() -> CodecError {
-    CodecError::fatal(StageId::None, "excluded symbol in arithmetic encoder")
+impl RecipTable {
+    fn new() -> Self {
+        let mut m = [0u64; RECIP_MAX + 1];
+        let mut s = [0u8; RECIP_MAX + 1];
+        for d in 1..=RECIP_MAX {
+            let k = 31 - (d as u32).leading_zeros();
+            let sh = 32 + k;
+            let d64 = d as u64;
+            m[d] = (1u64 << sh).div_ceil(d64);
+            s[d] = sh as u8;
+        }
+        Self { m, s }
+    }
+
+    #[inline(always)]
+    pub(crate) fn div_u32(&self, n: u32, d: u32) -> u32 {
+        debug_assert!(n <= (1u32 << 31));
+        debug_assert!(d > 0);
+        let idx = d as usize;
+        if idx < self.m.len() {
+            ((u64::from(n) * self.m[idx]) >> self.s[idx]) as u32
+        } else {
+            n / d
+        }
+    }
 }
 
-#[cold]
-#[inline(never)]
-fn err_enc_null_order() -> CodecError {
-    CodecError::fatal(StageId::None, "cannot escape null order in arithmetic encoder")
+static RECIP_TABLE: OnceLock<RecipTable> = OnceLock::new();
+
+#[inline]
+pub(crate) fn recip_table() -> &'static RecipTable {
+    RECIP_TABLE.get_or_init(RecipTable::new)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +118,8 @@ pub enum DecodedSymbol {
 
 pub struct ArithmeticBitWriter {
     data: Vec<u8>,
-    curr_byte: u8,
-    curr_bit: u8,
+    bit_buf: u64,
+    bits_used: u8,
 }
 
 impl Default for ArithmeticBitWriter {
@@ -71,8 +134,8 @@ impl ArithmeticBitWriter {
     pub fn new() -> Self {
         Self {
             data: Vec::new(),
-            curr_byte: 0,
-            curr_bit: 0,
+            bit_buf: 0,
+            bits_used: 0,
         }
     }
 
@@ -80,110 +143,147 @@ impl ArithmeticBitWriter {
     pub fn with_buffer(data: Vec<u8>) -> Self {
         Self {
             data,
-            curr_byte: 0,
-            curr_bit: 0,
+            bit_buf: 0,
+            bits_used: 0,
         }
     }
 
-    #[inline(always)]
-    fn emit_byte(&mut self, b: u8) -> Result<(), CodecError> {
-        if self.data.len() == self.data.capacity() {
+    #[cold]
+    #[inline(never)]
+    fn emit_u64(&mut self, word: u64) -> Result<(), AriError> {
+        if self.data.capacity() - self.data.len() < 8 {
             let grow = self.data.capacity().max(256);
             self.data
                 .try_reserve(grow)
-                .map_err(|_| CodecError::OutOfMemory)?;
+                .map_err(|_| AriError::OutOfMemory)?;
         }
-        self.data.push(b);
+        self.data.extend_from_slice(&word.to_be_bytes());
         Ok(())
     }
 
     #[inline(always)]
-    pub fn write_bit<const BIT: u8>(&mut self) -> Result<(), CodecError> {
-        self.curr_byte = (self.curr_byte << 1) | (BIT & 1);
-        self.curr_bit += 1;
-        if self.curr_bit == 8 {
-            let b = self.curr_byte;
-            self.curr_byte = 0;
-            self.curr_bit = 0;
-            self.emit_byte(b)?;
+    pub fn write_bits(&mut self, val: u64, count: u32) -> Result<(), AriError> {
+        debug_assert!((1..=31).contains(&count));
+        debug_assert!(val < (1u64 << count));
+        let used = u32::from(self.bits_used);
+        if used + count < 64 {
+            self.bit_buf = (self.bit_buf << count) | val;
+            self.bits_used = (used + count) as u8;
+        } else {
+            let hi_bits = 64 - used;
+            let rem = used + count - 64;
+            let word = (self.bit_buf << hi_bits) | (val >> rem);
+            self.emit_u64(word)?;
+            self.bit_buf = if rem == 0 {
+                0
+            } else {
+                val & ((1u64 << rem) - 1)
+            };
+            self.bits_used = rem as u8;
         }
         Ok(())
     }
 
-    pub fn write_n_zero_bits(&mut self, mut n: u64) -> Result<(), CodecError> {
+    #[inline(always)]
+    pub fn write_bit<const BIT: u8>(&mut self) -> Result<(), AriError> {
+        self.write_bits(u64::from(BIT & 1), 1)
+    }
+
+    #[inline(always)]
+    pub fn write_n_zero_bits(&mut self, n: u64) -> Result<(), AriError> {
         if n == 0 {
             return Ok(());
         }
-        if self.curr_bit > 0 {
-            let rem = u64::from(8 - self.curr_bit);
+        if n <= 31 {
+            return self.write_bits(0, n as u32);
+        }
+        self.write_n_zero_bits_slow(n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_n_zero_bits_slow(&mut self, mut n: u64) -> Result<(), AriError> {
+        if self.bits_used > 0 {
+            let rem = u64::from(64 - self.bits_used);
             if n >= rem {
-                self.curr_byte <<= rem as u8;
-                let b = self.curr_byte;
-                self.curr_byte = 0;
-                self.curr_bit = 0;
-                self.emit_byte(b)?;
+                let word = self.bit_buf << (rem as u32);
+                self.emit_u64(word)?;
+                self.bit_buf = 0;
+                self.bits_used = 0;
                 n -= rem;
             } else {
-                self.curr_byte <<= n as u8;
-                self.curr_bit += n as u8;
+                self.bit_buf <<= n as u32;
+                self.bits_used += n as u8;
                 return Ok(());
             }
         }
-        let full = usize::try_from(n / 8).map_err(|_| CodecError::OutOfMemory)?;
+        let full = usize::try_from(n / 8).map_err(|_| AriError::OutOfMemory)?;
         if full > 0 {
             self.data
                 .try_reserve(full)
-                .map_err(|_| CodecError::OutOfMemory)?;
+                .map_err(|_| AriError::OutOfMemory)?;
             self.data.resize(self.data.len() + full, 0);
         }
-        self.curr_bit = (n % 8) as u8;
-        // curr_byte is already 0, so curr_bit trailing zeros are represented cleanly.
+        self.bits_used = (n % 8) as u8;
+        self.bit_buf = 0;
         Ok(())
     }
 
-    pub fn write_n_one_bits(&mut self, mut n: u64) -> Result<(), CodecError> {
+    #[inline(always)]
+    pub fn write_n_one_bits(&mut self, n: u64) -> Result<(), AriError> {
         if n == 0 {
             return Ok(());
         }
-        if self.curr_bit > 0 {
-            let rem = u64::from(8 - self.curr_bit);
+        if n <= 31 {
+            return self.write_bits((1u64 << n) - 1, n as u32);
+        }
+        self.write_n_one_bits_slow(n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_n_one_bits_slow(&mut self, mut n: u64) -> Result<(), AriError> {
+        if self.bits_used > 0 {
+            let rem = u64::from(64 - self.bits_used);
             if n >= rem {
-                let r = rem as u8;
-                self.curr_byte = (self.curr_byte << r) | (0xFFu8 >> (8 - r));
-                let b = self.curr_byte;
-                self.curr_byte = 0;
-                self.curr_bit = 0;
-                self.emit_byte(b)?;
+                let r = rem as u32;
+                let word = (self.bit_buf << r) | (u64::MAX >> (64 - r));
+                self.emit_u64(word)?;
+                self.bit_buf = 0;
+                self.bits_used = 0;
                 n -= rem;
             } else {
-                let nu = n as u8;
-                self.curr_byte = (self.curr_byte << nu) | (0xFFu8 >> (8 - nu));
-                self.curr_bit += nu;
+                let nu = n as u32;
+                self.bit_buf = (self.bit_buf << nu) | (u64::MAX >> (64 - nu));
+                self.bits_used += n as u8;
                 return Ok(());
             }
         }
-        let full = usize::try_from(n / 8).map_err(|_| CodecError::OutOfMemory)?;
+        let full = usize::try_from(n / 8).map_err(|_| AriError::OutOfMemory)?;
         if full > 0 {
             self.data
                 .try_reserve(full)
-                .map_err(|_| CodecError::OutOfMemory)?;
+                .map_err(|_| AriError::OutOfMemory)?;
             self.data.resize(self.data.len() + full, 0xFF);
         }
         let tail = (n % 8) as u8;
         if tail > 0 {
-            self.curr_byte = 0xFFu8 >> (8 - tail);
-            self.curr_bit = tail;
+            self.bit_buf = (1u64 << tail) - 1;
+            self.bits_used = tail;
         }
         Ok(())
     }
 
-    pub fn pad(&mut self) -> Result<(), CodecError> {
-        if self.curr_bit > 0 {
-            let shift = 8 - self.curr_bit;
-            let b = self.curr_byte << shift;
-            self.curr_byte = 0;
-            self.curr_bit = 0;
-            self.emit_byte(b)?;
+    pub fn pad(&mut self) -> Result<(), AriError> {
+        if self.bits_used > 0 {
+            let nbytes = usize::from(self.bits_used.div_ceil(8));
+            let aligned = self.bit_buf << (64 - u32::from(self.bits_used));
+            self.data
+                .try_reserve(nbytes)
+                .map_err(|_| AriError::OutOfMemory)?;
+            self.data.extend_from_slice(&aligned.to_be_bytes()[..nbytes]);
+            self.bit_buf = 0;
+            self.bits_used = 0;
         }
         Ok(())
     }
@@ -199,6 +299,7 @@ pub struct ArithmeticEncoder {
     clow: u32,
     chigh: u32,
     nrbits: u64,
+    recip: &'static RecipTable,
 }
 
 impl Default for ArithmeticEncoder {
@@ -216,6 +317,7 @@ impl ArithmeticEncoder {
             clow: 0,
             chigh: CODER_LIMIT100 - 1,
             nrbits: 0,
+            recip: recip_table(),
         }
     }
 
@@ -226,57 +328,53 @@ impl ArithmeticEncoder {
             clow: 0,
             chigh: CODER_LIMIT100 - 1,
             nrbits: 0,
+            recip: recip_table(),
         }
     }
 
-    #[inline(always)]
-    pub fn encode(&mut self, s: Symbol) -> Result<(), CodecError> {
-        if s.scale == 0 || s.low_count >= s.high_count || s.high_count > s.scale {
-            return Err(CodecError::fatal(
-                StageId::None,
-                "invalid symbol interval in arithmetic encoder",
-            ));
+    #[cold]
+    #[inline(never)]
+    fn flush_nrbits_and_tail(
+        &mut self,
+        clow_local: u32,
+        bits: u64,
+        k: u32,
+    ) -> Result<(), AriError> {
+        let first = (clow_local >> 30) & 1;
+        if first == 0 {
+            self.bitwriter.write_bit::<0>()?;
+            self.bitwriter.write_n_one_bits(self.nrbits)?;
+        } else {
+            self.bitwriter.write_bit::<1>()?;
+            self.bitwriter.write_n_zero_bits(self.nrbits)?;
         }
-
-        let mut clow_local = self.clow;
-        let mut chigh_local = self.chigh;
-        let cstep = (chigh_local - clow_local + 1) / s.scale;
-        if cstep == 0 {
-            return Err(CodecError::fatal(
-                StageId::None,
-                "symbol scale exceeds arithmetic encoder range",
-            ));
+        self.nrbits = 0;
+        if k > 1 {
+            let rem = k - 1;
+            self.bitwriter
+                .write_bits(bits & ((1u64 << rem) - 1), rem)?;
         }
+        Ok(())
+    }
 
-        chigh_local = clow_local + (cstep * s.high_count) - 1;
-        clow_local += cstep * s.low_count;
-
-        while clow_local >= CODER_LIMIT050 || chigh_local < CODER_LIMIT050 {
-            if chigh_local < CODER_LIMIT050 {
-                self.bitwriter.write_bit::<0>()?;
-                if self.nrbits > 0 {
-                    self.bitwriter.write_n_one_bits(self.nrbits)?;
-                    self.nrbits = 0;
-                }
+    #[inline]
+    fn normalize(&mut self, mut clow_local: u32, mut chigh_local: u32) -> Result<(), AriError> {
+        if ((clow_local ^ chigh_local) & CODER_LIMIT050) == 0 {
+            let k = (((clow_local ^ chigh_local) << 1) | 1).leading_zeros();
+            let bits = u64::from(clow_local >> (31 - k));
+            if self.nrbits == 0 {
+                self.bitwriter.write_bits(bits, k)?;
             } else {
-                self.bitwriter.write_bit::<1>()?;
-                clow_local -= CODER_LIMIT050;
-                chigh_local -= CODER_LIMIT050;
-                if self.nrbits > 0 {
-                    self.bitwriter.write_n_zero_bits(self.nrbits)?;
-                    self.nrbits = 0;
-                }
+                self.flush_nrbits_and_tail(clow_local, bits, k)?;
             }
-            clow_local <<= 1;
-            chigh_local = (chigh_local << 1) + 1;
+            clow_local = (clow_local << k) & MASK100;
+            chigh_local = ((chigh_local << k) | ((1u32 << k) - 1)) & MASK100;
         }
 
         while clow_local >= CODER_LIMIT025 && chigh_local < CODER_LIMIT075 {
             self.nrbits += 1;
-            clow_local -= CODER_LIMIT025;
-            chigh_local -= CODER_LIMIT025;
-            clow_local <<= 1;
-            chigh_local = (chigh_local << 1) + 1;
+            clow_local = (clow_local - CODER_LIMIT025) << 1;
+            chigh_local = ((chigh_local - CODER_LIMIT025) << 1) + 1;
         }
 
         self.clow = clow_local;
@@ -284,7 +382,46 @@ impl ArithmeticEncoder {
         Ok(())
     }
 
-    pub fn finalize(mut self) -> Result<Vec<u8>, CodecError> {
+    #[inline]
+    pub fn encode(&mut self, s: Symbol) -> Result<(), AriError> {
+        if s.scale == 0 || s.low_count >= s.high_count || s.high_count > s.scale {
+            return Err(AriError::InvalidInterval);
+        }
+
+        let clow_base = self.clow;
+        let cstep = self.recip.div_u32(self.chigh - clow_base + 1, s.scale);
+        if cstep == 0 {
+            return Err(AriError::ScaleExceedsRange);
+        }
+
+        let chigh_local = clow_base + (cstep * s.high_count) - 1;
+        let clow_local = clow_base + (cstep * s.low_count);
+        self.normalize(clow_local, chigh_local)
+    }
+
+    #[inline]
+    pub(crate) fn encode_binary(
+        &mut self,
+        counts0: u32,
+        scale: u32,
+        bit: u8,
+    ) -> Result<(), AriError> {
+        debug_assert!(scale > 0 && counts0 > 0 && counts0 < scale);
+        let clow_base = self.clow;
+        let cstep = self.recip.div_u32(self.chigh - clow_base + 1, scale);
+        if cstep == 0 {
+            return Err(AriError::ScaleExceedsRange);
+        }
+        let split = cstep * counts0;
+        let (clow_local, chigh_local) = if bit == 0 {
+            (clow_base, clow_base + split - 1)
+        } else {
+            (clow_base + split, clow_base + (cstep * scale) - 1)
+        };
+        self.normalize(clow_local, chigh_local)
+    }
+
+    pub fn finalize(mut self) -> Result<Vec<u8>, AriError> {
         if self.clow < CODER_LIMIT025 {
             self.bitwriter.write_bit::<0>()?;
             self.bitwriter.write_bit::<1>()?;
@@ -315,10 +452,11 @@ pub struct ArithmeticDecoder<'a> {
     clow: u32,
     chigh: u32,
     cstep: u32,
+    recip: &'static RecipTable,
 }
 
 impl<'a> ArithmeticDecoder<'a> {
-    pub fn new(data: &'a [u8]) -> Result<Self, CodecError> {
+    pub fn new(data: &'a [u8]) -> Result<Self, AriError> {
         let mut dec = Self {
             data,
             pos: 0,
@@ -330,6 +468,7 @@ impl<'a> ArithmeticDecoder<'a> {
             clow: 0,
             chigh: CODER_LIMIT100 - 1,
             cstep: 0,
+            recip: recip_table(),
         };
         dec.ccode = dec.read_bits(CODER_USE_BITS as i32)?;
         Ok(dec)
@@ -337,7 +476,7 @@ impl<'a> ArithmeticDecoder<'a> {
 
     #[cold]
     #[inline(never)]
-    fn fill_bit_reservoir(&mut self) -> Result<(), CodecError> {
+    fn fill_bit_reservoir(&mut self) -> Result<(), AriError> {
         let rem = &self.data[self.pos..];
         if rem.len() >= 8 {
             let n = ((64 - self.bits_left) / 8) as usize;
@@ -356,10 +495,7 @@ impl<'a> ArithmeticDecoder<'a> {
             } else {
                 self.eof_zero_bytes += 1;
                 if self.eof_zero_bytes > 512 {
-                    return Err(CodecError::fatal(
-                        StageId::None,
-                        "unexpected end of arithmetic stream",
-                    ));
+                    return Err(AriError::UnexpectedEof);
                 }
                 0
             };
@@ -370,7 +506,7 @@ impl<'a> ArithmeticDecoder<'a> {
     }
 
     #[inline(always)]
-    fn read_bits(&mut self, k: i32) -> Result<u32, CodecError> {
+    fn read_bits(&mut self, k: i32) -> Result<u32, AriError> {
         debug_assert!((1..=31).contains(&k));
         if self.bits_left < k {
             self.fill_bit_reservoir()?;
@@ -381,47 +517,18 @@ impl<'a> ArithmeticDecoder<'a> {
     }
 
     #[inline(always)]
-    pub fn decode_count(&mut self, scale: u32) -> Result<u32, CodecError> {
-        if scale == 0 || self.chigh < self.clow || self.ccode < self.clow || self.ccode > self.chigh
-        {
-            return Err(err_corrupted());
-        }
-        let cstep = ((self.chigh - self.clow) + 1) / scale;
-        if cstep == 0 {
-            return Err(err_corrupted());
-        }
-        self.cstep = cstep;
-
-        let count = (self.ccode - self.clow) / cstep;
-        if count >= scale {
-            return Err(err_corrupted());
-        }
-        Ok(count)
-    }
-
-    #[inline(always)]
-    pub fn decode(&mut self, dec_or_unused: Symbol) -> Result<(), CodecError> {
-        let s = dec_or_unused;
-        const MASK100: u32 = CODER_LIMIT100 - 1;
-        if self.cstep == 0 || s.low_count >= s.high_count || s.high_count > s.scale {
-            return Err(err_corrupted());
-        }
-
-        let mut ccode_local = self.ccode;
-        let mut clow_local = self.clow;
-        let mut chigh_local = clow_local + (self.cstep * s.high_count) - 1;
-        clow_local += self.cstep * s.low_count;
-
-        if ccode_local < clow_local || ccode_local > chigh_local {
-            return Err(err_corrupted());
-        }
-
+    fn normalize(
+        &mut self,
+        mut clow_local: u32,
+        mut chigh_local: u32,
+        mut ccode_local: u32,
+    ) -> Result<(), AriError> {
         if ((clow_local ^ chigh_local) & CODER_LIMIT050) == 0 {
             let k = (((clow_local ^ chigh_local) << 1) | 1).leading_zeros();
             if self.eof_zero_bytes > 8 {
                 self.eof_e12_bits = self.eof_e12_bits.saturating_add(k);
                 if self.eof_e12_bits > 64 {
-                    return Err(err_eof());
+                    return Err(AriError::UnexpectedEof);
                 }
             }
             clow_local = (clow_local << k) & MASK100;
@@ -430,18 +537,113 @@ impl<'a> ArithmeticDecoder<'a> {
         }
 
         while clow_local >= CODER_LIMIT025 && chigh_local < CODER_LIMIT075 {
-            clow_local -= CODER_LIMIT025;
-            chigh_local -= CODER_LIMIT025;
-            ccode_local -= CODER_LIMIT025;
-            clow_local <<= 1;
-            chigh_local = (chigh_local << 1) + 1;
-            ccode_local = (ccode_local << 1) | self.read_bits(1)?;
+            clow_local = (clow_local - CODER_LIMIT025) << 1;
+            chigh_local = ((chigh_local - CODER_LIMIT025) << 1) + 1;
+            ccode_local = ((ccode_local - CODER_LIMIT025) << 1) | self.read_bits(1)?;
         }
 
         self.chigh = chigh_local;
         self.clow = clow_local;
         self.ccode = ccode_local;
         Ok(())
+    }
+
+    #[inline(always)]
+    pub fn decode_count(&mut self, scale: u32) -> Result<u32, AriError> {
+        if scale == 0 || self.chigh < self.clow || self.ccode < self.clow || self.ccode > self.chigh
+        {
+            return Err(AriError::Corrupted);
+        }
+        let cstep = self.recip.div_u32((self.chigh - self.clow) + 1, scale);
+        if cstep == 0 {
+            return Err(AriError::Corrupted);
+        }
+        self.cstep = cstep;
+
+        let count = (self.ccode - self.clow) / cstep;
+        if count >= scale {
+            return Err(AriError::Corrupted);
+        }
+        Ok(count)
+    }
+
+    #[inline(always)]
+    pub fn decode(&mut self, dec_or_unused: Symbol) -> Result<(), AriError> {
+        let s = dec_or_unused;
+        if self.cstep == 0 || s.low_count >= s.high_count || s.high_count > s.scale {
+            return Err(AriError::Corrupted);
+        }
+
+        let ccode_local = self.ccode;
+        let clow_base = self.clow;
+        let chigh_local = clow_base + (self.cstep * s.high_count) - 1;
+        let clow_local = clow_base + (self.cstep * s.low_count);
+
+        if ccode_local < clow_local || ccode_local > chigh_local {
+            return Err(AriError::Corrupted);
+        }
+
+        self.normalize(clow_local, chigh_local, ccode_local)
+    }
+
+    #[inline(always)]
+    pub(crate) fn prepare_step(&mut self, scale: u32) -> Result<(u32, u32), AriError> {
+        if scale == 0 || self.chigh < self.clow || self.ccode < self.clow || self.ccode > self.chigh
+        {
+            return Err(AriError::Corrupted);
+        }
+        let cstep = self.recip.div_u32((self.chigh - self.clow) + 1, scale);
+        if cstep == 0 {
+            return Err(AriError::Corrupted);
+        }
+        let diff = self.ccode - self.clow;
+        if diff >= cstep * scale {
+            return Err(AriError::Corrupted);
+        }
+        Ok((cstep, diff))
+    }
+
+    #[inline(always)]
+    pub(crate) fn finish_decode_offsets(&mut self, lo_off: u32, hi_off: u32) -> Result<(), AriError> {
+        let clow_base = self.clow;
+        let clow_local = clow_base + lo_off;
+        let chigh_local = clow_base + hi_off - 1;
+        let ccode_local = self.ccode;
+        if ccode_local < clow_local || ccode_local > chigh_local {
+            return Err(AriError::Corrupted);
+        }
+        self.normalize(clow_local, chigh_local, ccode_local)
+    }
+
+    #[inline(always)]
+    pub(crate) fn decode_binary(&mut self, counts0: u32, scale: u32) -> Result<u8, AriError> {
+        if scale == 0
+            || counts0 == 0
+            || counts0 >= scale
+            || self.chigh < self.clow
+            || self.ccode < self.clow
+            || self.ccode > self.chigh
+        {
+            return Err(AriError::Corrupted);
+        }
+        let clow_base = self.clow;
+        let cstep = self.recip.div_u32((self.chigh - clow_base) + 1, scale);
+        if cstep == 0 {
+            return Err(AriError::Corrupted);
+        }
+        let diff = self.ccode - clow_base;
+        let scale_span = cstep * scale;
+        if diff >= scale_span {
+            return Err(AriError::Corrupted);
+        }
+        let split = cstep * counts0;
+        let (bit, clow_local, chigh_local) = if diff < split {
+            (0u8, clow_base, clow_base + split - 1)
+        } else {
+            (1u8, clow_base + split, clow_base + scale_span - 1)
+        };
+        self.normalize(clow_local, chigh_local, self.ccode)?;
+        Ok(bit)
     }
 }
 
@@ -476,7 +678,8 @@ pub struct ModelS {
     totals_end: usize,
     sb_mask: u64,
 
-    totals: Vec<u32>,
+    totals_small: [u32; 66],
+    totals_large: Vec<u32>,
     scoreboard: Vec<u8>,
     nodes: Vec<SNode>,
     counts_pool: Vec<u16>,
@@ -485,7 +688,7 @@ pub struct ModelS {
 }
 
 impl ModelS {
-    pub fn new(max_s: i32, max_c: i32, max_o: i32, c_lim: i32) -> Result<Self, CodecError> {
+    pub fn new(max_s: i32, max_c: i32, max_o: i32, c_lim: i32) -> Result<Self, AriError> {
         let max_order_i = max_o + 1;
         if !(0..8).contains(&max_order_i)
             || max_s <= 0
@@ -495,10 +698,7 @@ impl ModelS {
             || c_lim <= 1
             || c_lim > 65535
         {
-            return Err(CodecError::fatal(
-                StageId::None,
-                "invalid model_s configuration",
-            ));
+            return Err(AriError::InvalidModelSConfig);
         }
 
         let max_symbol = max_s as usize;
@@ -507,34 +707,32 @@ impl ModelS {
         let max_count = c_lim as u16;
         let use_bitmask = max_symbol <= 64;
 
-        let mut totals = Vec::new();
-        totals
-            .try_reserve_exact(max_symbol + 2)
-            .map_err(|_| CodecError::OutOfMemory)?;
-        totals.resize(max_symbol + 2, 0);
-
+        let mut totals_large = Vec::new();
         let mut scoreboard = Vec::new();
         if !use_bitmask {
+            totals_large
+                .try_reserve_exact(max_symbol + 2)
+                .map_err(|_| AriError::OutOfMemory)?;
+            totals_large.resize(max_symbol + 2, 0);
+
             scoreboard
                 .try_reserve_exact(max_symbol)
-                .map_err(|_| CodecError::OutOfMemory)?;
+                .map_err(|_| AriError::OutOfMemory)?;
             scoreboard.resize(max_symbol, 0);
         }
 
         let mut nodes = Vec::new();
-        nodes
-            .try_reserve(64)
-            .map_err(|_| CodecError::OutOfMemory)?;
+        nodes.try_reserve(64).map_err(|_| AriError::OutOfMemory)?;
 
         let mut counts_pool = Vec::new();
         counts_pool
             .try_reserve(max_symbol.saturating_mul(16))
-            .map_err(|_| CodecError::OutOfMemory)?;
+            .map_err(|_| AriError::OutOfMemory)?;
 
         let mut links_pool = Vec::new();
         links_pool
             .try_reserve(max_context.max(1).saturating_mul(16))
-            .map_err(|_| CodecError::OutOfMemory)?;
+            .map_err(|_| AriError::OutOfMemory)?;
 
         let mut m = Self {
             max_symbol,
@@ -546,7 +744,8 @@ impl ModelS {
             sb0_count: max_symbol,
             totals_end: 1,
             sb_mask: 0,
-            totals,
+            totals_small: [0; 66],
+            totals_large,
             scoreboard,
             nodes,
             counts_pool,
@@ -556,10 +755,10 @@ impl ModelS {
 
         // Node 0: null table (uniform probability 1 for all symbols)
         let null_idx = m.alloc_node(false)?;
-        let null_off = u32::try_from(m.counts_pool.len()).map_err(|_| CodecError::OutOfMemory)?;
+        let null_off = u32::try_from(m.counts_pool.len()).map_err(|_| AriError::OutOfMemory)?;
         m.counts_pool
             .try_reserve(max_symbol)
-            .map_err(|_| CodecError::OutOfMemory)?;
+            .map_err(|_| AriError::OutOfMemory)?;
         m.counts_pool.resize(m.counts_pool.len() + max_symbol, 1);
         m.nodes[null_idx as usize].counts_offset = null_off;
         m.nodes[null_idx as usize].max_count = 1;
@@ -580,40 +779,47 @@ impl ModelS {
         Ok(m)
     }
 
-    fn alloc_node(&mut self, with_links: bool) -> Result<u32, CodecError> {
-        let idx = u32::try_from(self.nodes.len()).map_err(|_| CodecError::OutOfMemory)?;
+    #[inline(always)]
+    fn totals_slice(&self) -> &[u32] {
+        if self.use_bitmask {
+            &self.totals_small[..=self.totals_end]
+        } else {
+            &self.totals_large[..=self.totals_end]
+        }
+    }
+
+    fn alloc_node(&mut self, with_links: bool) -> Result<u32, AriError> {
+        let idx = u32::try_from(self.nodes.len()).map_err(|_| AriError::OutOfMemory)?;
         if idx == NONE {
-            return Err(CodecError::OutOfMemory);
+            return Err(AriError::OutOfMemory);
         }
         let mut node = SNode::default();
         if with_links && self.max_context > 0 {
-            let off = u32::try_from(self.links_pool.len()).map_err(|_| CodecError::OutOfMemory)?;
+            let off = u32::try_from(self.links_pool.len()).map_err(|_| AriError::OutOfMemory)?;
             if off == NONE {
-                return Err(CodecError::OutOfMemory);
+                return Err(AriError::OutOfMemory);
             }
             self.links_pool
                 .try_reserve(self.max_context)
-                .map_err(|_| CodecError::OutOfMemory)?;
+                .map_err(|_| AriError::OutOfMemory)?;
             self.links_pool
                 .resize(self.links_pool.len() + self.max_context, NONE);
             node.links_offset = off;
         }
-        self.nodes
-            .try_reserve(1)
-            .map_err(|_| CodecError::OutOfMemory)?;
+        self.nodes.try_reserve(1).map_err(|_| AriError::OutOfMemory)?;
         self.nodes.push(node);
         Ok(idx)
     }
 
     #[cold]
-    fn alloc_counts(&mut self, node_idx: usize) -> Result<(), CodecError> {
-        let off = u32::try_from(self.counts_pool.len()).map_err(|_| CodecError::OutOfMemory)?;
+    fn alloc_counts(&mut self, node_idx: usize) -> Result<(), AriError> {
+        let off = u32::try_from(self.counts_pool.len()).map_err(|_| AriError::OutOfMemory)?;
         if off == NONE {
-            return Err(CodecError::OutOfMemory);
+            return Err(AriError::OutOfMemory);
         }
         self.counts_pool
             .try_reserve(self.max_symbol)
-            .map_err(|_| CodecError::OutOfMemory)?;
+            .map_err(|_| AriError::OutOfMemory)?;
         self.counts_pool
             .resize(self.counts_pool.len() + self.max_symbol, 0);
         self.nodes[node_idx].counts_offset = off;
@@ -646,7 +852,7 @@ impl ModelS {
     }
 
     #[inline(always)]
-    pub fn update_model(&mut self, symbol: i32) -> Result<(), CodecError> {
+    pub fn update_model(&mut self, symbol: i32) -> Result<(), AriError> {
         if symbol >= 0 {
             let sym = symbol as usize;
             let start_order = if self.current_order < 1 {
@@ -688,24 +894,52 @@ impl ModelS {
     }
 
     #[inline(always)]
-    pub fn shift_context(&mut self, c: i32) -> Result<(), CodecError> {
+    fn step_link(
+        &mut self,
+        parent_node: usize,
+        sym: usize,
+        with_links: bool,
+    ) -> Result<u32, AriError> {
+        let links = self.nodes[parent_node].links_offset as usize;
+        let mut child = self.links_pool[links + sym];
+        if child == NONE {
+            child = self.alloc_node(with_links)?;
+            self.links_pool[links + sym] = child;
+        }
+        Ok(child)
+    }
+
+    #[inline(always)]
+    pub fn shift_context(&mut self, c: i32) -> Result<(), AriError> {
         if self.max_order < 2 || c < 0 {
             return Ok(());
         }
         let cu = c as usize;
         if cu >= self.max_context {
-            return Err(err_corrupted());
+            return Err(AriError::Corrupted);
         }
 
         for i in (2..=self.max_order).rev() {
-            let parent_links = self.nodes[self.contexts[i - 1] as usize].links_offset as usize;
-            let mut child = self.links_pool[parent_links + cu];
-            if child == NONE {
-                child = self.alloc_node(i < self.max_order)?;
-                self.links_pool[parent_links + cu] = child;
-            }
-            self.contexts[i] = child;
+            let parent = self.contexts[i - 1] as usize;
+            self.contexts[i] = self.step_link(parent, cu, i < self.max_order)?;
         }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn select_context_2(&mut self, c1: i32, c2: i32) -> Result<(), AriError> {
+        if self.max_order != 3
+            || c1 < 0
+            || (c1 as usize) >= self.max_context
+            || c2 < 0
+            || (c2 as usize) >= self.max_context
+        {
+            return Err(AriError::Corrupted);
+        }
+        let root = self.contexts[1] as usize;
+        let n_c1 = self.step_link(root, c1 as usize, true)?;
+        self.contexts[3] = self.step_link(n_c1 as usize, c2 as usize, false)?;
+        self.contexts[2] = self.step_link(root, c2 as usize, true)?;
         Ok(())
     }
 
@@ -732,12 +966,17 @@ impl ModelS {
     }
 
     #[inline(always)]
-    fn totalize_table(&mut self, node_idx: usize) -> Result<(), CodecError> {
+    fn totalize_table(&mut self, node_idx: usize) -> Result<(), AriError> {
         let off = self.nodes[node_idx].counts_offset;
         if off == NONE {
             self.alloc_counts(node_idx)?;
-            self.totals[0] = 1;
-            self.totals[1] = 0;
+            if self.use_bitmask {
+                self.totals_small[0] = 1;
+                self.totals_small[1] = 0;
+            } else {
+                self.totals_large[0] = 1;
+                self.totals_large[1] = 0;
+            }
             self.totals_end = 1;
             return Ok(());
         }
@@ -749,24 +988,34 @@ impl ModelS {
 
         let end = max_sym + 1;
         self.totals_end = end;
-        self.totals[end] = 0;
 
         let counts = &self.counts_pool[off..off + max_sym];
-        let tot = &mut self.totals[1..=max_sym];
         let mut curr_total = 0u32;
 
         if self.use_bitmask {
+            self.totals_small[end] = 0;
+            let tot = &mut self.totals_small[1..=max_sym];
             let mask = self.sb_mask;
             let mut new_nonzero = 0u64;
-            for (i, (&c, t)) in counts.iter().zip(tot.iter_mut()).enumerate().rev() {
-                let allow = ((!mask >> i) & 1) as u32;
-                curr_total += u32::from(c) * allow;
-                new_nonzero |= u64::from(c != 0) << i;
-                *t = curr_total;
+            if mask == 0 {
+                for (i, (&c, t)) in counts.iter().zip(tot.iter_mut()).enumerate().rev() {
+                    curr_total += u32::from(c);
+                    new_nonzero |= u64::from(c != 0) << i;
+                    *t = curr_total;
+                }
+            } else {
+                for (i, (&c, t)) in counts.iter().zip(tot.iter_mut()).enumerate().rev() {
+                    let allow = ((!mask >> i) & 1) as u32;
+                    curr_total += u32::from(c) * allow;
+                    new_nonzero |= u64::from(c != 0) << i;
+                    *t = curr_total;
+                }
             }
             self.sb_mask = mask | new_nonzero;
             self.sb0_count = self.max_symbol - (self.sb_mask.count_ones() as usize);
         } else {
+            self.totals_large[end] = 0;
+            let tot = &mut self.totals_large[1..=max_sym];
             let sb = &mut self.scoreboard[..max_sym];
             for ((&c, s), t) in counts.iter().zip(sb.iter_mut()).zip(tot.iter_mut()).rev() {
                 if *s == 0 && c > 0 {
@@ -785,16 +1034,24 @@ impl ModelS {
         } else {
             let num = (self.sb0_count as u32) * ((local_symb - self.sb0_count) as u32);
             let den = (local_symb as u32) * u32::from(node_max_count);
-            (num / den) + 1
+            if num < den {
+                1u32
+            } else {
+                (num / den) + 1
+            }
         };
-        self.totals[0] = curr_total + esc_prob;
+        if self.use_bitmask {
+            self.totals_small[0] = curr_total + esc_prob;
+        } else {
+            self.totals_large[0] = curr_total + esc_prob;
+        }
         Ok(())
     }
 
     #[inline(always)]
-    pub fn convert_int_to_symbol(&mut self, c: i32) -> Result<(bool, Symbol), CodecError> {
+    pub fn convert_int_to_symbol(&mut self, c: i32) -> Result<(bool, Symbol), AriError> {
         if c < 0 || (c as usize) >= self.max_symbol || self.current_order > self.max_order {
-            return Err(err_enc_range());
+            return Err(AriError::EncRange);
         }
 
         let node_idx = self.contexts[self.current_order] as usize;
@@ -802,13 +1059,14 @@ impl ModelS {
 
         let cu = c as usize;
         let off = self.nodes[node_idx].counts_offset as usize;
-        let scale = self.totals[0];
+        let tot = self.totals_slice();
+        let scale = tot[0];
 
         if self.counts_pool[off + cu] > 0 {
-            let low_count = self.totals[cu + 2];
-            let high_count = self.totals[cu + 1];
+            let low_count = tot[cu + 2];
+            let high_count = tot[cu + 1];
             if high_count <= low_count {
-                return Err(err_enc_excluded());
+                return Err(AriError::EncExcluded);
             }
             return Ok((
                 false,
@@ -820,12 +1078,12 @@ impl ModelS {
             ));
         }
 
-        if self.current_order == 0 || self.totals[0] <= self.totals[1] {
-            return Err(err_enc_null_order());
+        if self.current_order == 0 || tot[0] <= tot[1] {
+            return Err(AriError::EncNullOrder);
         }
         let sym = Symbol {
-            low_count: self.totals[1],
-            high_count: self.totals[0],
+            low_count: tot[1],
+            high_count: tot[0],
             scale,
         };
         self.current_order -= 1;
@@ -833,13 +1091,13 @@ impl ModelS {
     }
 
     #[inline(always)]
-    pub fn get_symbol_scale(&mut self) -> Result<u32, CodecError> {
+    pub fn get_symbol_scale(&mut self) -> Result<u32, AriError> {
         if self.current_order > self.max_order {
-            return Err(err_corrupted());
+            return Err(AriError::Corrupted);
         }
         let node_idx = self.contexts[self.current_order] as usize;
         self.totalize_table(node_idx)?;
-        Ok(self.totals[0])
+        Ok(self.totals_slice()[0])
     }
 
     #[inline(always)]
@@ -847,8 +1105,8 @@ impl ModelS {
         &mut self,
         count: u32,
         scale: u32,
-    ) -> Result<(DecodedSymbol, Symbol), CodecError> {
-        let tot = &self.totals[..=self.totals_end];
+    ) -> Result<(DecodedSymbol, Symbol), AriError> {
+        let tot = self.totals_slice();
         let c = if self.totals_end <= 16 {
             tot[1..self.totals_end]
                 .iter()
@@ -859,7 +1117,7 @@ impl ModelS {
         };
 
         if c > self.totals_end || count < tot[c] || tot[c - 1] <= tot[c] {
-            return Err(err_corrupted());
+            return Err(AriError::Corrupted);
         }
 
         let sym = Symbol {
@@ -870,7 +1128,7 @@ impl ModelS {
 
         if c == 1 {
             if self.current_order == 0 {
-                return Err(err_corrupted());
+                return Err(AriError::Corrupted);
             }
             self.current_order -= 1;
             Ok((DecodedSymbol::Escape, sym))
@@ -879,8 +1137,8 @@ impl ModelS {
         }
     }
 
-    #[inline(always)]
-    pub fn encode(&mut self, enc: &mut ArithmeticEncoder, c: i32) -> Result<(), CodecError> {
+    #[inline]
+    pub fn encode(&mut self, enc: &mut ArithmeticEncoder, c: i32) -> Result<(), AriError> {
         loop {
             let (esc, sym) = self.convert_int_to_symbol(c)?;
             enc.encode(sym)?;
@@ -891,19 +1149,242 @@ impl ModelS {
         self.update_model(c)
     }
 
-    #[inline(always)]
-    pub fn decode(&mut self, dec: &mut ArithmeticDecoder<'_>) -> Result<u16, CodecError> {
+    #[inline]
+    pub fn decode(&mut self, dec: &mut ArithmeticDecoder<'_>) -> Result<u16, AriError> {
         let decoded = loop {
-            let scale = self.get_symbol_scale()?;
-            let count = dec.decode_count(scale)?;
-            let (val, sym) = self.convert_symbol_to_int(count, scale)?;
-            dec.decode(sym)?;
-            if let DecodedSymbol::Symbol(v) = val {
-                break v;
+            if self.current_order > self.max_order {
+                return Err(AriError::Corrupted);
+            }
+            let node_idx = self.contexts[self.current_order] as usize;
+            self.totalize_table(node_idx)?;
+            let tot = self.totals_slice();
+            let scale = tot[0];
+            let (cstep, diff) = dec.prepare_step(scale)?;
+
+            let c = if self.totals_end <= 16 {
+                tot[1..self.totals_end]
+                    .iter()
+                    .position(|&t| diff >= cstep * t)
+                    .map_or(self.totals_end, |p| p + 1)
+            } else {
+                tot[1..self.totals_end].partition_point(|&t| diff < cstep * t) + 1
+            };
+
+            if c > self.totals_end || diff < cstep * tot[c] || tot[c - 1] <= tot[c] {
+                return Err(AriError::Corrupted);
+            }
+
+            let lo_off = cstep * tot[c];
+            let hi_off = cstep * tot[c - 1];
+            dec.finish_decode_offsets(lo_off, hi_off)?;
+
+            if c == 1 {
+                if self.current_order == 0 {
+                    return Err(AriError::Corrupted);
+                }
+                self.current_order -= 1;
+            } else {
+                break (c - 2) as u16;
             }
         };
         self.update_model(i32::from(decoded))?;
         Ok(decoded)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FlatBNode {
+    counts0: u16,
+    counts1: u16,
+}
+
+impl FlatBNode {
+    const INIT: Self = Self {
+        counts0: 1,
+        counts1: 1,
+    };
+
+    #[inline(always)]
+    fn scale(self) -> u32 {
+        u32::from(self.counts0) + u32::from(self.counts1)
+    }
+
+    #[inline(always)]
+    fn rescale(&mut self) {
+        self.counts0 = (self.counts0 >> 1).max(1);
+        self.counts1 = (self.counts1 >> 1).max(1);
+    }
+
+    #[inline(always)]
+    fn update_and_rescale(&mut self, bit: u8, max_count: u16) {
+        let updated = if bit == 0 {
+            self.counts0 += 1;
+            self.counts0
+        } else {
+            self.counts1 += 1;
+            self.counts1
+        };
+        if updated >= max_count {
+            self.rescale();
+        }
+    }
+}
+
+pub struct FlatModelB0 {
+    node: FlatBNode,
+    max_count: u16,
+}
+
+impl FlatModelB0 {
+    #[inline]
+    pub fn new(c_lim: i32) -> Result<Self, AriError> {
+        if c_lim <= 1 || c_lim > 65535 {
+            return Err(AriError::InvalidModelBConfig);
+        }
+        Ok(Self {
+            node: FlatBNode::INIT,
+            max_count: c_lim as u16,
+        })
+    }
+
+    #[inline]
+    pub fn encode(&mut self, enc: &mut ArithmeticEncoder, bit: u8) -> Result<(), AriError> {
+        enc.encode_binary(u32::from(self.node.counts0), self.node.scale(), bit)?;
+        self.node.update_and_rescale(bit, self.max_count);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn decode(&mut self, dec: &mut ArithmeticDecoder<'_>) -> Result<u8, AriError> {
+        let bit = dec.decode_binary(u32::from(self.node.counts0), self.node.scale())?;
+        self.node.update_and_rescale(bit, self.max_count);
+        Ok(bit)
+    }
+
+    #[inline]
+    pub fn flush_model(&mut self) {
+        self.node.rescale();
+    }
+}
+
+pub struct FlatModelB1<const N: usize> {
+    nodes: [FlatBNode; N],
+    max_count: u16,
+}
+
+impl<const N: usize> FlatModelB1<N> {
+    #[inline]
+    pub fn new(c_lim: i32) -> Result<Self, AriError> {
+        if c_lim <= 1 || c_lim > 65535 || N == 0 {
+            return Err(AriError::InvalidModelBConfig);
+        }
+        Ok(Self {
+            nodes: [FlatBNode::INIT; N],
+            max_count: c_lim as u16,
+        })
+    }
+
+    #[inline]
+    pub fn encode_ctx(
+        &mut self,
+        enc: &mut ArithmeticEncoder,
+        ctx: i32,
+        bit: u8,
+    ) -> Result<(), AriError> {
+        if ctx < 0 || (ctx as usize) >= N {
+            return Err(AriError::Corrupted);
+        }
+        let node = &mut self.nodes[ctx as usize];
+        enc.encode_binary(u32::from(node.counts0), node.scale(), bit)?;
+        node.update_and_rescale(bit, self.max_count);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn decode_ctx(
+        &mut self,
+        dec: &mut ArithmeticDecoder<'_>,
+        ctx: i32,
+    ) -> Result<u8, AriError> {
+        if ctx < 0 || (ctx as usize) >= N {
+            return Err(AriError::Corrupted);
+        }
+        let node = &mut self.nodes[ctx as usize];
+        let bit = dec.decode_binary(u32::from(node.counts0), node.scale())?;
+        node.update_and_rescale(bit, self.max_count);
+        Ok(bit)
+    }
+
+    pub fn flush_model(&mut self) {
+        for node in &mut self.nodes {
+            node.rescale();
+        }
+    }
+}
+
+pub struct FlatModelB2 {
+    nodes: Vec<FlatBNode>,
+    dim0: usize,
+    max_count: u16,
+}
+
+impl FlatModelB2 {
+    pub fn new(dim0: usize, c_lim: i32) -> Result<Self, AriError> {
+        if dim0 == 0 || c_lim <= 1 || c_lim > 65535 {
+            return Err(AriError::InvalidModelBConfig);
+        }
+        let total = dim0.checked_mul(16).ok_or(AriError::OutOfMemory)?;
+        let mut nodes = Vec::new();
+        nodes
+            .try_reserve_exact(total)
+            .map_err(|_| AriError::OutOfMemory)?;
+        nodes.resize(total, FlatBNode::INIT);
+        Ok(Self {
+            nodes,
+            dim0,
+            max_count: c_lim as u16,
+        })
+    }
+
+    #[inline]
+    pub fn encode_ctx(
+        &mut self,
+        enc: &mut ArithmeticEncoder,
+        c0: i32,
+        c1: i32,
+        bit: u8,
+    ) -> Result<(), AriError> {
+        if c0 < 0 || c1 < 0 || (c0 as usize) >= self.dim0 || (c1 as usize) >= 16 {
+            return Err(AriError::Corrupted);
+        }
+        let idx = ((c0 as usize) << 4) | (c1 as usize);
+        let node = &mut self.nodes[idx];
+        enc.encode_binary(u32::from(node.counts0), node.scale(), bit)?;
+        node.update_and_rescale(bit, self.max_count);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn decode_ctx(
+        &mut self,
+        dec: &mut ArithmeticDecoder<'_>,
+        c0: i32,
+        c1: i32,
+    ) -> Result<u8, AriError> {
+        if c0 < 0 || c1 < 0 || (c0 as usize) >= self.dim0 || (c1 as usize) >= 16 {
+            return Err(AriError::Corrupted);
+        }
+        let idx = ((c0 as usize) << 4) | (c1 as usize);
+        let node = &mut self.nodes[idx];
+        let bit = dec.decode_binary(u32::from(node.counts0), node.scale())?;
+        node.update_and_rescale(bit, self.max_count);
+        Ok(bit)
+    }
+
+    pub fn flush_model(&mut self) {
+        for node in &mut self.nodes {
+            node.rescale();
+        }
     }
 }
 
@@ -962,7 +1443,7 @@ impl ModelB {
         max_o: i32,
         c_lim: i32,
         max_c_leaf: i32,
-    ) -> Result<Self, CodecError> {
+    ) -> Result<Self, AriError> {
         let max_order_i = max_o + 1;
         if !(0..8).contains(&max_order_i)
             || max_c < 0
@@ -970,10 +1451,7 @@ impl ModelB {
             || c_lim <= 1
             || c_lim > 65535
         {
-            return Err(CodecError::fatal(
-                StageId::None,
-                "invalid model_b configuration",
-            ));
+            return Err(AriError::InvalidModelBConfig);
         }
 
         let max_context = max_c as usize;
@@ -986,14 +1464,12 @@ impl ModelB {
         };
 
         let mut nodes = Vec::new();
-        nodes
-            .try_reserve(64)
-            .map_err(|_| CodecError::OutOfMemory)?;
+        nodes.try_reserve(64).map_err(|_| AriError::OutOfMemory)?;
 
         let mut links_pool = Vec::new();
         links_pool
             .try_reserve(max_context.max(1).saturating_mul(8))
-            .map_err(|_| CodecError::OutOfMemory)?;
+            .map_err(|_| AriError::OutOfMemory)?;
 
         let mut m = Self {
             max_context,
@@ -1044,27 +1520,25 @@ impl ModelB {
         Ok(m)
     }
 
-    fn alloc_node_sized(&mut self, link_width: usize) -> Result<u32, CodecError> {
-        let idx = u32::try_from(self.nodes.len()).map_err(|_| CodecError::OutOfMemory)?;
+    fn alloc_node_sized(&mut self, link_width: usize) -> Result<u32, AriError> {
+        let idx = u32::try_from(self.nodes.len()).map_err(|_| AriError::OutOfMemory)?;
         if idx == NONE {
-            return Err(CodecError::OutOfMemory);
+            return Err(AriError::OutOfMemory);
         }
         let mut node = BNode::default();
         if link_width > 0 {
-            let off = u32::try_from(self.links_pool.len()).map_err(|_| CodecError::OutOfMemory)?;
+            let off = u32::try_from(self.links_pool.len()).map_err(|_| AriError::OutOfMemory)?;
             if off == NONE {
-                return Err(CodecError::OutOfMemory);
+                return Err(AriError::OutOfMemory);
             }
             self.links_pool
                 .try_reserve(link_width)
-                .map_err(|_| CodecError::OutOfMemory)?;
+                .map_err(|_| AriError::OutOfMemory)?;
             self.links_pool
                 .resize(self.links_pool.len() + link_width, NONE);
             node.links_offset = off;
         }
-        self.nodes
-            .try_reserve(1)
-            .map_err(|_| CodecError::OutOfMemory)?;
+        self.nodes.try_reserve(1).map_err(|_| AriError::OutOfMemory)?;
         self.nodes.push(node);
         Ok(idx)
     }
@@ -1076,13 +1550,13 @@ impl ModelB {
     }
 
     #[inline(always)]
-    pub fn shift_context(&mut self, c: i32) -> Result<(), CodecError> {
+    pub fn shift_context(&mut self, c: i32) -> Result<(), AriError> {
         if self.max_order < 2 || c < 0 {
             return Ok(());
         }
         let cu = c as usize;
         if cu >= self.max_context {
-            return Err(err_corrupted());
+            return Err(AriError::Corrupted);
         }
 
         for i in (2..=self.max_order).rev() {
@@ -1092,7 +1566,7 @@ impl ModelB {
                 self.max_context
             };
             if cu >= req_width {
-                return Err(err_corrupted());
+                return Err(AriError::Corrupted);
             }
             let parent_links = self.nodes[self.contexts[i - 1] as usize].links_offset as usize;
             let mut child = self.links_pool[parent_links + cu];
@@ -1120,7 +1594,7 @@ impl ModelB {
         parent_node: usize,
         sym: usize,
         child_width: usize,
-    ) -> Result<u32, CodecError> {
+    ) -> Result<u32, AriError> {
         let links = self.nodes[parent_node].links_offset as usize;
         let mut child = self.links_pool[links + sym];
         if child == NONE {
@@ -1131,7 +1605,7 @@ impl ModelB {
     }
 
     #[inline(always)]
-    pub fn select_context_3(&mut self, c1: i32, c2: i32, c3: i32) -> Result<(), CodecError> {
+    pub fn select_context_3(&mut self, c1: i32, c2: i32, c3: i32) -> Result<(), AriError> {
         if self.max_order != 4
             || c1 < 0
             || (c1 as usize) >= self.max_context
@@ -1140,7 +1614,7 @@ impl ModelB {
             || c3 < 0
             || (c3 as usize) >= self.leaf_link_width
         {
-            return Err(err_corrupted());
+            return Err(AriError::Corrupted);
         }
         let n2 = self.step_link(self.contexts[1] as usize, c1 as usize, self.max_context)?;
         let n3 = self.step_link(n2 as usize, c2 as usize, self.leaf_link_width)?;
@@ -1149,24 +1623,11 @@ impl ModelB {
     }
 
     #[inline(always)]
-    pub fn encode(&mut self, enc: &mut ArithmeticEncoder, bit: i32) -> Result<(), CodecError> {
+    pub fn encode(&mut self, enc: &mut ArithmeticEncoder, bit: i32) -> Result<(), AriError> {
         let ctx_idx = self.contexts[self.max_order & 7] as usize;
         let node = &mut self.nodes[ctx_idx];
         node.check_counts();
-        let sym = if bit == 0 {
-            Symbol {
-                low_count: 0,
-                high_count: u32::from(node.counts0),
-                scale: node.scale,
-            }
-        } else {
-            Symbol {
-                low_count: u32::from(node.counts0),
-                high_count: node.scale,
-                scale: node.scale,
-            }
-        };
-        enc.encode(sym)?;
+        enc.encode_binary(u32::from(node.counts0), node.scale, u8::from(bit != 0))?;
         if bit >= 0 {
             let updated = if bit == 0 {
                 node.counts0 += 1;
@@ -1184,33 +1645,11 @@ impl ModelB {
     }
 
     #[inline(always)]
-    pub fn decode(&mut self, dec: &mut ArithmeticDecoder<'_>) -> Result<u8, CodecError> {
+    pub fn decode(&mut self, dec: &mut ArithmeticDecoder<'_>) -> Result<u8, AriError> {
         let ctx_idx = self.contexts[self.max_order & 7] as usize;
         let node = &mut self.nodes[ctx_idx];
         node.check_counts();
-        let scale = node.scale;
-        let counts0 = u32::from(node.counts0);
-        let count = dec.decode_count(scale)?;
-        let (bit, sym) = if count < counts0 {
-            (
-                0u8,
-                Symbol {
-                    low_count: 0,
-                    high_count: counts0,
-                    scale,
-                },
-            )
-        } else {
-            (
-                1u8,
-                Symbol {
-                    low_count: counts0,
-                    high_count: scale,
-                    scale,
-                },
-            )
-        };
-        dec.decode(sym)?;
+        let bit = dec.decode_binary(u32::from(node.counts0), node.scale)?;
         let updated = if bit == 0 {
             node.counts0 += 1;
             node.counts0
@@ -1226,47 +1665,42 @@ impl ModelB {
     }
 }
 
-#[inline(always)]
-pub fn encode_equiprobable_bit(enc: &mut ArithmeticEncoder, bit: u8) -> Result<(), CodecError> {
-    let sym = if bit == 0 {
-        Symbol {
-            low_count: 0,
-            high_count: 1,
-            scale: 2,
-        }
+#[inline]
+pub fn encode_equiprobable_bit(enc: &mut ArithmeticEncoder, bit: u8) -> Result<(), AriError> {
+    let clow_base = enc.clow;
+    let cstep = ((enc.chigh - clow_base) + 1) >> 1;
+    if cstep == 0 {
+        return Err(AriError::ScaleExceedsRange);
+    }
+    let (clow_local, chigh_local) = if bit == 0 {
+        (clow_base, clow_base + cstep - 1)
     } else {
-        Symbol {
-            low_count: 1,
-            high_count: 2,
-            scale: 2,
-        }
+        (clow_base + cstep, clow_base + (cstep << 1) - 1)
     };
-    enc.encode(sym)
+    enc.normalize(clow_local, chigh_local)
 }
 
-#[inline(always)]
-pub fn decode_equiprobable_bit(dec: &mut ArithmeticDecoder<'_>) -> Result<u8, CodecError> {
-    let count = dec.decode_count(2)?;
-    let (bit, sym) = if count == 0 {
-        (
-            0u8,
-            Symbol {
-                low_count: 0,
-                high_count: 1,
-                scale: 2,
-            },
-        )
+#[inline]
+pub fn decode_equiprobable_bit(dec: &mut ArithmeticDecoder<'_>) -> Result<u8, AriError> {
+    if dec.chigh < dec.clow || dec.ccode < dec.clow || dec.ccode > dec.chigh {
+        return Err(AriError::Corrupted);
+    }
+    let clow_base = dec.clow;
+    let cstep = ((dec.chigh - clow_base) + 1) >> 1;
+    if cstep == 0 {
+        return Err(AriError::Corrupted);
+    }
+    let diff = dec.ccode - clow_base;
+    let scale_span = cstep << 1;
+    if diff >= scale_span {
+        return Err(AriError::Corrupted);
+    }
+    let (bit, clow_local, chigh_local) = if diff < cstep {
+        (0u8, clow_base, clow_base + cstep - 1)
     } else {
-        (
-            1u8,
-            Symbol {
-                low_count: 1,
-                high_count: 2,
-                scale: 2,
-            },
-        )
+        (1u8, clow_base + cstep, clow_base + scale_span - 1)
     };
-    dec.decode(sym)?;
+    dec.normalize(clow_local, chigh_local, dec.ccode)?;
     Ok(bit)
 }
 
@@ -1762,5 +2196,148 @@ mod tests {
         mrd.flush_model();
         mrd.shift_context(1).unwrap();
         assert_eq!(mrd.decode(&mut dr).unwrap(), 5);
+    }
+
+    #[test]
+    fn recip_table_exact_and_wave1_models_parity() {
+        let rt = recip_table();
+        for d in 1..=(RECIP_MAX as u32) {
+            let max_n = 1u32 << 31;
+            let boundaries = [0, 1, d.saturating_sub(1), d, d + 1, max_n - d, max_n - 1, max_n];
+            for &n in &boundaries {
+                assert_eq!(rt.div_u32(n, d), n / d, "n={n}, d={d}");
+            }
+            for step in 0..16u32 {
+                let n = step.wrapping_mul(134_217_727).wrapping_add(d) & ((1u32 << 31) - 1);
+                assert_eq!(rt.div_u32(n, d), n / d, "stride n={n}, d={d}");
+            }
+        }
+        // Fallback > RECIP_MAX
+        assert_eq!(rt.div_u32(1u32 << 31, 4099), (1u32 << 31) / 4099);
+
+        // 64-bit ArithmeticBitWriter across 64-bit word boundaries and large runs
+        let mut abw = ArithmeticBitWriter::new();
+        for i in 0..70u32 {
+            if (i & 1) == 0 {
+                abw.write_bit::<1>().unwrap();
+            } else {
+                abw.write_bit::<0>().unwrap();
+            }
+        }
+        abw.write_bits(0x5A5A5, 20).unwrap();
+        abw.write_n_zero_bits(75).unwrap();
+        abw.write_n_one_bits(91).unwrap();
+        abw.pad().unwrap();
+        let abw_bytes = abw.into_data();
+        assert!(!abw_bytes.is_empty());
+
+        // ModelS::select_context_2 matches sequential shift_context(c1); shift_context(c2)
+        let mut enc_ref = ArithmeticEncoder::new();
+        let mut m_ref = ModelS::new(11, 16, 2, 255).unwrap();
+        let mut enc_fast = ArithmeticEncoder::new();
+        let mut m_fast = ModelS::new(11, 16, 2, 255).unwrap();
+        for i in 0i32..3000 {
+            let c1 = (i * 13 + (i >> 4)) % 16;
+            let c2 = (i * 7 + (i >> 2)) % 16;
+            let sym = (i * 5 + c1 + c2) % 9;
+            m_ref.shift_context(c1).unwrap();
+            m_ref.shift_context(c2).unwrap();
+            m_ref.exclude_symbols(8);
+            m_ref.encode(&mut enc_ref, sym).unwrap();
+
+            m_fast.select_context_2(c1, c2).unwrap();
+            m_fast.exclude_symbols(8);
+            m_fast.encode(&mut enc_fast, sym).unwrap();
+
+            if i % 700 == 699 {
+                m_ref.flush_model();
+                m_fast.flush_model();
+            }
+        }
+        let bytes_ref = enc_ref.finalize().unwrap();
+        let bytes_fast = enc_fast.finalize().unwrap();
+        assert_eq!(bytes_fast, bytes_ref);
+
+        let mut dec = ArithmeticDecoder::new(&bytes_fast).unwrap();
+        let mut m_dec = ModelS::new(11, 16, 2, 255).unwrap();
+        for i in 0i32..3000 {
+            let c1 = (i * 13 + (i >> 4)) % 16;
+            let c2 = (i * 7 + (i >> 2)) % 16;
+            let expected = ((i * 5 + c1 + c2) % 9) as u16;
+            m_dec.select_context_2(c1, c2).unwrap();
+            m_dec.exclude_symbols(8);
+            assert_eq!(m_dec.decode(&mut dec).unwrap(), expected);
+            if i % 700 == 699 {
+                m_dec.flush_model();
+            }
+        }
+
+        // FlatModelB0 / FlatModelB1 / FlatModelB2 match sparse ModelB bit-for-bit + equiprobable
+        let mut enc_mb = ArithmeticEncoder::new();
+        let mut enc_fb = ArithmeticEncoder::new();
+        let mut mb0 = ModelB::new(1, 0, 255, -1).unwrap();
+        let mut fb0 = FlatModelB0::new(255).unwrap();
+        let mut mb1 = ModelB::new(9, 1, 255, -1).unwrap();
+        let mut fb1 = FlatModelB1::<9>::new(255).unwrap();
+        let mut mb2 = ModelB::new(16, 2, 255, -1).unwrap();
+        let mut fb2 = FlatModelB2::new(16, 255).unwrap();
+        for i in 0i32..2500 {
+            let b0 = ((i * 3 + 1) & 1) as u8;
+            let b1 = (((i >> 2) + i) % 3 == 0) as u8;
+            let b2 = ((i * 11) % 5 == 0) as u8;
+            let c1 = (i * 5) % 9;
+            let x0 = (i * 3) % 16;
+            let x1 = (i * 7) % 16;
+
+            mb0.encode(&mut enc_mb, i32::from(b0)).unwrap();
+            fb0.encode(&mut enc_fb, b0).unwrap();
+
+            mb1.shift_context(c1).unwrap();
+            mb1.encode(&mut enc_mb, i32::from(b1)).unwrap();
+            fb1.encode_ctx(&mut enc_fb, c1, b1).unwrap();
+
+            mb2.shift_context(x0).unwrap();
+            mb2.shift_context(x1).unwrap();
+            mb2.encode(&mut enc_mb, i32::from(b2)).unwrap();
+            fb2.encode_ctx(&mut enc_fb, x0, x1, b2).unwrap();
+
+            encode_equiprobable_bit(&mut enc_mb, b0 ^ b1).unwrap();
+            encode_equiprobable_bit(&mut enc_fb, b0 ^ b1).unwrap();
+
+            if i == 1200 {
+                mb0.flush_model();
+                fb0.flush_model();
+                mb1.flush_model();
+                fb1.flush_model();
+                mb2.flush_model();
+                fb2.flush_model();
+            }
+        }
+        let out_mb = enc_mb.finalize().unwrap();
+        let out_fb = enc_fb.finalize().unwrap();
+        assert_eq!(out_fb, out_mb);
+
+        let mut dec_fb = ArithmeticDecoder::new(&out_fb).unwrap();
+        let mut fd0 = FlatModelB0::new(255).unwrap();
+        let mut fd1 = FlatModelB1::<9>::new(255).unwrap();
+        let mut fd2 = FlatModelB2::new(16, 255).unwrap();
+        for i in 0i32..2500 {
+            let b0 = ((i * 3 + 1) & 1) as u8;
+            let b1 = (((i >> 2) + i) % 3 == 0) as u8;
+            let b2 = ((i * 11) % 5 == 0) as u8;
+            let c1 = (i * 5) % 9;
+            let x0 = (i * 3) % 16;
+            let x1 = (i * 7) % 16;
+
+            assert_eq!(fd0.decode(&mut dec_fb).unwrap(), b0);
+            assert_eq!(fd1.decode_ctx(&mut dec_fb, c1).unwrap(), b1);
+            assert_eq!(fd2.decode_ctx(&mut dec_fb, x0, x1).unwrap(), b2);
+            assert_eq!(decode_equiprobable_bit(&mut dec_fb).unwrap(), b0 ^ b1);
+            if i == 1200 {
+                fd0.flush_model();
+                fd1.flush_model();
+                fd2.flush_model();
+            }
+        }
     }
 }

@@ -108,29 +108,29 @@ node benches/bench_wasm.mjs
 
 ### Native Benchmarks (Rust `--release` vs. C++ `-O3` via `bench_native`)
 
-| Case | Input (B) | PJG (B) | Rust Compress | C++ Compress | Ratio | Rust Decompress | C++ Decompress |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `thumb_64x64_base` | 1,276 | 1,096 | 1.08 ms | 1.13 ms | 0.96× | 1.06 ms | 1.05 ms |
-| `web_1024x768_base` | 210,165 | 155,711 | 123.99 ms | 124.63 ms | 0.99× | 125.84 ms | 126.48 ms |
-| `prog_1280x960_420` | 304,993 | 241,664 | 218.92 ms | 194.97 ms | 1.12× | 235.06 ms | 220.00 ms |
-| `photo_2048x1536_444` | 2,143,101 | 1,681,269 | 1,351.65 ms | 1,267.74 ms | 1.07× | 1,388.57 ms | 1,355.89 ms |
+| Case | Input (B) | PJG (B) | Rust Compress | C++ Compress | C Ratio | Rust Decompress | C++ Decompress | D Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `thumb_64x64_base` | 1,276 | 1,096 | 0.82 ms | 1.09 ms | 0.75× | 0.85 ms | 1.04 ms | 0.82× |
+| `web_1024x768_base` | 210,165 | 155,711 | 86.49 ms | 113.25 ms | 0.76× | 85.93 ms | 117.30 ms | 0.73× |
+| `prog_1280x960_420` | 304,993 | 241,664 | 148.48 ms | 190.56 ms | 0.78× | 151.50 ms | 210.83 ms | 0.72× |
+| `photo_2048x1536_444` | 2,143,101 | 1,681,269 | 984.97 ms | 1,245.01 ms | 0.79× | 955.44 ms | 1,311.75 ms | 0.73× |
 
-Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **Rust 31,704 KiB (30.96 MiB)** vs. **C++ 35,120 KiB (34.30 MiB)**.
+Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **Rust 29,588 KiB (28.89 MiB)** vs. **C++ 35,140 KiB (34.32 MiB)**.
 
 ### WebAssembly Artifacts & Runtime Benchmarks (Rust `wasm-bindgen` vs. Emscripten)
 
 | Implementation | `packjpg.wasm` (raw / gz / br) | `packjpg.js` (raw / gz / br) | Total Brotli |
 | --- | --- | --- | ---: |
-| Rust `wasm-bindgen` (`+simd128`) | 303,970 / 97,989 / 68,435 B | 8,017 / 2,015 / 1,800 B | 70,235 B |
+| Rust `wasm-bindgen` (`+simd128`) | 232,100 / 79,451 / 63,335 B | 8,017 / 2,015 / 1,800 B | 65,135 B |
 | Emscripten C++ (`-O3 -flto`) | 183,442 / 56,391 / 45,059 B | 8,959 / 3,238 / 2,924 B | 47,983 B |
 
 | Case | Rust C (ms) | Em C (ms) | Rust D (ms) | Em D (ms) | Rust Peak Heap | Em Peak Heap |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `thumb_64x64_base` | 1.82 | 1.89 | 1.53 | 1.85 | 1.19 MiB | 16.00 MiB |
-| `web_1024x768_base` | 149.75 | 151.67 | 154.27 | 154.94 | 4.50 MiB | 16.00 MiB |
-| `prog_1280x960_420` | 241.68 | 237.23 | 273.45 | 260.55 | 6.00 MiB | 16.00 MiB |
-| `photo_2048x1536_444` | 1,561.06 | 1,554.60 | 1,609.83 | 1,620.23 | 32.44 MiB | 40.00 MiB |
-| `synthetic_4096x2560` | 124.53 | 65.38 | 168.12 | 107.03 | 27.81 MiB | 27.75 MiB |
+| `thumb_64x64_base` | 1.15 | 2.12 | 1.15 | 1.99 | 1.19 MiB | 16.00 MiB |
+| `web_1024x768_base` | 106.20 | 137.29 | 100.96 | 143.58 | 4.50 MiB | 16.00 MiB |
+| `prog_1280x960_420` | 188.22 | 233.43 | 191.95 | 263.72 | 6.00 MiB | 16.00 MiB |
+| `photo_2048x1536_444` | 1,196.93 | 1,548.68 | 1,117.85 | 1,602.28 | 32.44 MiB | 40.00 MiB |
+| `synthetic_4096x2560` | 58.10 | 64.80 | 74.96 | 102.68 | 27.81 MiB | 27.75 MiB |
 
 ---
 

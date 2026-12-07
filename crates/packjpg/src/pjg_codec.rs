@@ -1,6 +1,7 @@
 use crate::aricoder::{
-    decode_equiprobable_bit, encode_equiprobable_bit, ArithmeticDecoder, ArithmeticEncoder, ModelB,
-    ModelS,
+    decode_equiprobable_bit, encode_equiprobable_bit, recip_table, ArithmeticDecoder,
+    ArithmeticEncoder, FlatModelB0, FlatModelB1, FlatModelB2, ModelB, ModelS, RecipTable,
+    RECIP_MAX,
 };
 use crate::bitops::ByteReader;
 use crate::context::{
@@ -37,6 +38,24 @@ fn get_context_nnb(pos: usize, w: usize) -> (Option<usize>, Option<usize>) {
     } else {
         (Some(pos - 1), Some(pos - w))
     }
+}
+
+#[inline(always)]
+fn pjg_aavrg_interior(prev2: &[u16], prev1: &[u16], curr_row: &[u16], p_x: usize) -> i32 {
+    const W0: u32 = ABS_CTX_WEIGHTS[0];
+    const W1: u32 = ABS_CTX_WEIGHTS[1];
+    const W2: u32 = ABS_CTX_WEIGHTS[2];
+    const W3: u32 = ABS_CTX_WEIGHTS[3];
+    const W4: u32 = ABS_CTX_WEIGHTS[4];
+    const W5: u32 = ABS_CTX_WEIGHTS[5];
+
+    let ctx_avr = u32::from(prev2[p_x]) * W0
+        + u32::from(prev1[p_x - 1]) * W1
+        + u32::from(prev1[p_x]) * W2
+        + u32::from(prev1[p_x + 1]) * W3
+        + u32::from(curr_row[p_x - 2]) * W4
+        + u32::from(curr_row[p_x - 1]) * W5;
+    ((ctx_avr + (ABS_CTX_WEIGHT_SUM / 2)) / ABS_CTX_WEIGHT_SUM) as i32
 }
 
 #[inline(always)]
@@ -133,6 +152,8 @@ fn pjg_lakh_context(
     neighbor_off: usize,
     pred_cf: &[i32; 8],
     pos: usize,
+    q0: u16,
+    recip: &RecipTable,
 ) -> i32 {
     let npos = pos - neighbor_off;
     let mut pred: i64 = 0;
@@ -145,10 +166,16 @@ fn pjg_lakh_context(
     pred -= (i64::from(coeffs_hi[5][pos]) - i64::from(coeffs_hi[5][npos])) * i64::from(pred_cf[6]);
     pred -= (i64::from(coeffs_hi[6][pos]) + i64::from(coeffs_hi[6][npos])) * i64::from(pred_cf[7]);
 
-    if pred_cf[0] != 0 {
-        let p0 = i64::from(pred_cf[0]);
-        let half = p0 / 2;
-        pred = if pred > 0 { pred + half } else { pred - half } / p0;
+    if q0 != 0 && pred != 0 {
+        let a = pred.unsigned_abs();
+        let num = ((a >> 12) + u64::from(q0)) >> 1;
+        let q = u64::from(q0);
+        let mag = if num <= (1u64 << 31) && usize::from(q0) <= RECIP_MAX {
+            u64::from(recip.div_u32(num as u32, u32::from(q0)))
+        } else {
+            num / q
+        };
+        pred = if pred > 0 { mag as i64 } else { -(mag as i64) };
     } else {
         pred = 0;
     }
@@ -163,15 +190,20 @@ fn pjg_get_zerosort_scan(
     sv: &mut [u8; 64],
     cmp: usize,
 ) {
-    let mut zdist = [0u32; 64];
-    let bc = geom.cmpnfo[cmp].bc;
+    let mut zdist = if coeffs.zdist_valid {
+        coeffs.zdist[cmp]
+    } else {
+        let bc = geom.cmpnfo[cmp].bc;
+        let mut zd = [0u32; 64];
+        for (bpos, slot) in zd.iter_mut().enumerate() {
+            let band = coeffs.band(cmp, bpos, bc);
+            *slot = band.iter().filter(|&&v| v == 0).count() as u32;
+        }
+        zd
+    };
 
     for (i, slot) in sv.iter_mut().enumerate() {
         *slot = i as u8;
-    }
-    for bpos in 0..64 {
-        let band = &coeffs.colldata[cmp][bpos][..bc];
-        zdist[bpos] = band.iter().filter(|&&v| v == 0).count() as u32;
     }
 
     let mut done = false;
@@ -474,13 +506,17 @@ fn pjg_encode_zdst_low(
     let ctx_zdst = &coeffs.zdstdata[cmp][..bc];
 
     for dpos in 0..bc {
-        model.shift_context((i32::from(ctx_zdst[dpos]) + 3) / 7)?;
-        model.shift_context(i32::from(ctx_eobx[dpos]))?;
+        model.select_context_2(
+            (i32::from(ctx_zdst[dpos]) + 3) / 7,
+            i32::from(ctx_eobx[dpos]),
+        )?;
         model.encode(enc, i32::from(zdstls_x[dpos]))?;
     }
     for dpos in 0..bc {
-        model.shift_context((i32::from(ctx_zdst[dpos]) + 3) / 7)?;
-        model.shift_context(i32::from(ctx_eoby[dpos]))?;
+        model.select_context_2(
+            (i32::from(ctx_zdst[dpos]) + 3) / 7,
+            i32::from(ctx_eoby[dpos]),
+        )?;
         model.encode(enc, i32::from(zdstls_y[dpos]))?;
     }
     Ok(())
@@ -501,14 +537,145 @@ fn pjg_decode_zdst_low(
     let ctx_zdst = &coeffs.zdstdata[cmp][..bc];
 
     for dpos in 0..bc {
-        model.shift_context((i32::from(ctx_zdst[dpos]) + 3) / 7)?;
-        model.shift_context(i32::from(ctx_eobx[dpos]))?;
+        model.select_context_2(
+            (i32::from(ctx_zdst[dpos]) + 3) / 7,
+            i32::from(ctx_eobx[dpos]),
+        )?;
         zdstls_x[dpos] = model.decode(dec)? as u8;
     }
     for dpos in 0..bc {
-        model.shift_context((i32::from(ctx_zdst[dpos]) + 3) / 7)?;
-        model.shift_context(i32::from(ctx_eoby[dpos]))?;
+        model.select_context_2(
+            (i32::from(ctx_zdst[dpos]) + 3) / 7,
+            i32::from(ctx_eoby[dpos]),
+        )?;
         zdstls_y[dpos] = model.decode(dec)? as u8;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn encode_ac_high_cell(
+    ctx_avr: i32,
+    snum: i32,
+    cval: i16,
+    max_len: i32,
+    b_x: u8,
+    b_y: u8,
+    dpos: usize,
+    p_x: usize,
+    p_y: usize,
+    w: usize,
+    mod_len: &mut ModelS,
+    mod_res: &mut FlatModelB2,
+    mod_sgn: &mut FlatModelB1<9>,
+    enc: &mut ArithmeticEncoder,
+    sgn_store: &mut [u8],
+    zdst_slot: &mut u8,
+    eob_x_slot: &mut u8,
+    eob_y_slot: &mut u8,
+    absv_out: &mut u16,
+    remaining_nonzero: &mut usize,
+) -> Result<(), CodecError> {
+    let ctx_len = bitlen_1024p(ctx_avr);
+    mod_len.select_context_2(ctx_len, snum)?;
+    mod_len.exclude_symbols(max_len);
+
+    if cval == 0 {
+        mod_len.encode(enc, 0)?;
+    } else {
+        let absv = abs_val_i16(cval);
+        let clen = bitlen_1024p(absv);
+        let sgn = u8::from(cval <= 0);
+        mod_len.encode(enc, clen)?;
+        for bp in (0..=(clen - 2)).rev() {
+            let bt = bit_n_i32(absv, bp as u32);
+            mod_res.encode_ctx(enc, snum, bp, bt)?;
+        }
+        let mut ctx_sgn = if p_x > 0 {
+            i32::from(sgn_store[dpos - 1])
+        } else {
+            0
+        };
+        if p_y > 0 {
+            ctx_sgn += 3 * i32::from(sgn_store[dpos - w]);
+        }
+        mod_sgn.encode_ctx(enc, ctx_sgn, sgn)?;
+
+        *absv_out = absv as u16;
+        sgn_store[dpos] = sgn + 1;
+        *zdst_slot -= 1;
+        if *zdst_slot == 0 {
+            *remaining_nonzero -= 1;
+        }
+        if b_x > *eob_x_slot {
+            *eob_x_slot = b_x;
+        }
+        if b_y > *eob_y_slot {
+            *eob_y_slot = b_y;
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn decode_ac_high_cell(
+    ctx_avr: i32,
+    snum: i32,
+    max_len: i32,
+    b_x: u8,
+    b_y: u8,
+    dpos: usize,
+    p_x: usize,
+    p_y: usize,
+    w: usize,
+    mod_len: &mut ModelS,
+    mod_res: &mut FlatModelB2,
+    mod_sgn: &mut FlatModelB1<9>,
+    dec: &mut ArithmeticDecoder<'_>,
+    band_slot: &mut i16,
+    sgn_store: &mut [u8],
+    zdst_slot: &mut u8,
+    eob_x_slot: &mut u8,
+    eob_y_slot: &mut u8,
+    absv_out: &mut u16,
+    remaining_nonzero: &mut usize,
+) -> Result<(), CodecError> {
+    let ctx_len = bitlen_1024p(ctx_avr);
+    mod_len.select_context_2(ctx_len, snum)?;
+    mod_len.exclude_symbols(max_len);
+
+    let clen = i32::from(mod_len.decode(dec)?);
+    if clen != 0 {
+        let mut absv = 1i32;
+        for bp in (0..=(clen - 2)).rev() {
+            let bt = mod_res.decode_ctx(dec, snum, bp)?;
+            absv = (absv << 1) | i32::from(bt);
+        }
+        let mut ctx_sgn = if p_x > 0 {
+            i32::from(sgn_store[dpos - 1])
+        } else {
+            0
+        };
+        if p_y > 0 {
+            ctx_sgn += 3 * i32::from(sgn_store[dpos - w]);
+        }
+        let sgn = mod_sgn.decode_ctx(dec, ctx_sgn)?;
+
+        *band_slot = if sgn == 0 { absv as i16 } else { -(absv as i16) };
+        *absv_out = absv as u16;
+        sgn_store[dpos] = sgn + 1;
+        *zdst_slot -= 1;
+        if *zdst_slot == 0 {
+            *remaining_nonzero -= 1;
+        }
+        if b_x > *eob_x_slot {
+            *eob_x_slot = b_x;
+        }
+        if b_y > *eob_y_slot {
+            *eob_y_slot = b_y;
+        }
     }
     Ok(())
 }
@@ -524,8 +691,8 @@ fn pjg_encode_ac_high(
     let segm_tab = &SEGM_TABLES[usize::from(settings.segm_cnt[cmp] - 1)];
 
     let mut mod_len = ModelS::new(11, segm_cnt.max(11), 2, 255)?;
-    let mut mod_res = ModelB::new(segm_cnt.max(16), 2, 255, -1)?;
-    let mut mod_sgn = ModelB::new(9, 1, 255, -1)?;
+    let mut mod_res = FlatModelB2::new(segm_cnt as usize, 255)?;
+    let mut mod_sgn = FlatModelB1::<9>::new(255)?;
 
     let bc = geom.cmpnfo[cmp].bc;
     let w = geom.cmpnfo[cmp].bch;
@@ -534,14 +701,11 @@ fn pjg_encode_ac_high(
     let mut sgn_store: Vec<u8> = try_zeroed_vec(bc)?;
     let mut zdstls: Vec<u8> = try_zeroed_vec(bc)?;
     zdstls.copy_from_slice(&coeffs.zdstdata[cmp][..bc]);
-
-    let eob_x = &mut coeffs.eobxhigh[cmp][..bc];
-    let eob_y = &mut coeffs.eobyhigh[cmp][..bc];
-    eob_x.fill(0);
-    eob_y.fill(0);
+    let mut remaining_nonzero = zdstls.iter().filter(|&&z| z != 0).count();
 
     let zsrt = coeffs.zsrtscan[cmp];
-    let bands = &coeffs.colldata[cmp];
+    coeffs.eobxhigh[cmp][..bc].fill(0);
+    coeffs.eobyhigh[cmp][..bc].fill(0);
 
     for &z in &zsrt[1..64] {
         let bpos = usize::from(z);
@@ -550,65 +714,118 @@ fn pjg_encode_ac_high(
         if b_x == 0 || b_y == 0 {
             continue;
         }
+        if remaining_nonzero == 0 {
+            break;
+        }
 
         absv_store.fill(0);
         sgn_store.fill(0);
 
-        let band = &bands[bpos][..bc];
         let max_val = geom.max_v(cmp, bpos);
         let max_len = bitlen_1024p(max_val);
+
+        let band = &coeffs.colldata[cmp][bpos * bc..(bpos + 1) * bc];
+        let eob_x = &mut coeffs.eobxhigh[cmp][..bc];
+        let eob_y = &mut coeffs.eobyhigh[cmp][..bc];
 
         let mut dpos = 0usize;
         let mut p_y = 0usize;
         while dpos < bc {
             let row_w = w.min(bc - dpos);
-            for p_x in 0..row_w {
-                if zdstls[dpos] != 0 {
-                    let r_x = w - (p_x + 1);
-                    let snum = i32::from(segm_tab[usize::from(zdstls[dpos] & 63)]);
-                    let ctx_avr = pjg_aavrg_context(&absv_store, w, dpos, p_y, p_x, r_x);
-                    let ctx_len = bitlen_1024p(ctx_avr);
-                    mod_len.shift_context(ctx_len)?;
-                    mod_len.shift_context(snum)?;
-                    mod_len.exclude_symbols(max_len);
+            if p_y >= 2 && row_w == w && w >= 4 {
+                let row_start = dpos;
+                let (prev_rows, curr_slice) = absv_store.split_at_mut(row_start);
+                let prev2 = &prev_rows[row_start - 2 * w..row_start - w];
+                let prev1 = &prev_rows[row_start - w..row_start];
+                let curr_row = &mut curr_slice[..w];
 
-                    let cval = band[dpos];
-                    if cval == 0 {
-                        mod_len.encode(enc, 0)?;
-                    } else {
-                        let absv = abs_val_i16(cval);
-                        let clen = bitlen_1024p(absv);
-                        let sgn = if cval > 0 { 0i32 } else { 1i32 };
-                        mod_len.encode(enc, clen)?;
-                        for bp in (0..=(clen - 2)).rev() {
-                            mod_res.shift_context(snum)?;
-                            mod_res.shift_context(bp)?;
-                            let bt = bit_n_i32(absv, bp as u32);
-                            mod_res.encode(enc, i32::from(bt))?;
-                        }
-                        let mut ctx_sgn = if p_x > 0 {
-                            i32::from(sgn_store[dpos - 1])
+                for p_x in 0..w {
+                    let cur_dpos = row_start + p_x;
+                    if zdstls[cur_dpos] != 0 {
+                        let snum = i32::from(segm_tab[usize::from(zdstls[cur_dpos] & 63)]);
+                        let ctx_avr = if p_x >= 2 && p_x + 1 < w {
+                            pjg_aavrg_interior(prev2, prev1, curr_row, p_x)
+                        } else if p_x == 0 {
+                            let s = u32::from(prev2[0]) * ABS_CTX_WEIGHTS[0]
+                                + u32::from(prev1[0]) * ABS_CTX_WEIGHTS[2]
+                                + u32::from(prev1[1]) * ABS_CTX_WEIGHTS[3];
+                            const SUM0: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[3];
+                            ((s + (SUM0 / 2)) / SUM0) as i32
+                        } else if p_x == 1 {
+                            let s = u32::from(prev2[1]) * ABS_CTX_WEIGHTS[0]
+                                + u32::from(prev1[0]) * ABS_CTX_WEIGHTS[1]
+                                + u32::from(prev1[1]) * ABS_CTX_WEIGHTS[2]
+                                + u32::from(prev1[2]) * ABS_CTX_WEIGHTS[3]
+                                + u32::from(curr_row[0]) * ABS_CTX_WEIGHTS[5];
+                            const SUM1: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[1] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[3] + ABS_CTX_WEIGHTS[5];
+                            ((s + (SUM1 / 2)) / SUM1) as i32
                         } else {
-                            0
+                            let s = u32::from(prev2[p_x]) * ABS_CTX_WEIGHTS[0]
+                                + u32::from(prev1[p_x - 1]) * ABS_CTX_WEIGHTS[1]
+                                + u32::from(prev1[p_x]) * ABS_CTX_WEIGHTS[2]
+                                + u32::from(curr_row[p_x - 2]) * ABS_CTX_WEIGHTS[4]
+                                + u32::from(curr_row[p_x - 1]) * ABS_CTX_WEIGHTS[5];
+                            const SUML: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[1] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[4] + ABS_CTX_WEIGHTS[5];
+                            ((s + (SUML / 2)) / SUML) as i32
                         };
-                        if p_y > 0 {
-                            ctx_sgn += 3 * i32::from(sgn_store[dpos - w]);
-                        }
-                        mod_sgn.shift_context(ctx_sgn)?;
-                        mod_sgn.encode(enc, sgn)?;
-
-                        absv_store[dpos] = absv as u16;
-                        sgn_store[dpos] = (sgn + 1) as u8;
-                        zdstls[dpos] -= 1;
-                        if b_x > eob_x[dpos] {
-                            eob_x[dpos] = b_x;
-                        }
-                        if b_y > eob_y[dpos] {
-                            eob_y[dpos] = b_y;
-                        }
+                        encode_ac_high_cell(
+                            ctx_avr,
+                            snum,
+                            band[cur_dpos],
+                            max_len,
+                            b_x,
+                            b_y,
+                            cur_dpos,
+                            p_x,
+                            p_y,
+                            w,
+                            &mut mod_len,
+                            &mut mod_res,
+                            &mut mod_sgn,
+                            enc,
+                            &mut sgn_store,
+                            &mut zdstls[cur_dpos],
+                            &mut eob_x[cur_dpos],
+                            &mut eob_y[cur_dpos],
+                            &mut curr_row[p_x],
+                            &mut remaining_nonzero,
+                        )?;
                     }
                 }
-                dpos += 1;
+                dpos = row_start + w;
+            } else {
+                for p_x in 0..row_w {
+                    if zdstls[dpos] != 0 {
+                        let r_x = w - (p_x + 1);
+                        let snum = i32::from(segm_tab[usize::from(zdstls[dpos] & 63)]);
+                        let ctx_avr = pjg_aavrg_context(&absv_store, w, dpos, p_y, p_x, r_x);
+                        let mut dummy_absv = 0u16;
+                        encode_ac_high_cell(
+                            ctx_avr,
+                            snum,
+                            band[dpos],
+                            max_len,
+                            b_x,
+                            b_y,
+                            dpos,
+                            p_x,
+                            p_y,
+                            w,
+                            &mut mod_len,
+                            &mut mod_res,
+                            &mut mod_sgn,
+                            enc,
+                            &mut sgn_store,
+                            &mut zdstls[dpos],
+                            &mut eob_x[dpos],
+                            &mut eob_y[dpos],
+                            &mut dummy_absv,
+                            &mut remaining_nonzero,
+                        )?;
+                        absv_store[dpos] = dummy_absv;
+                    }
+                    dpos += 1;
+                }
             }
             p_y += 1;
         }
@@ -632,8 +849,8 @@ fn pjg_decode_ac_high(
     let segm_tab = &SEGM_TABLES[usize::from(settings.segm_cnt[cmp] - 1)];
 
     let mut mod_len = ModelS::new(11, segm_cnt.max(11), 2, 255)?;
-    let mut mod_res = ModelB::new(segm_cnt.max(16), 2, 255, -1)?;
-    let mut mod_sgn = ModelB::new(9, 1, 255, -1)?;
+    let mut mod_res = FlatModelB2::new(segm_cnt as usize, 255)?;
+    let mut mod_sgn = FlatModelB1::<9>::new(255)?;
 
     let bc = geom.cmpnfo[cmp].bc;
     let w = geom.cmpnfo[cmp].bch;
@@ -642,14 +859,11 @@ fn pjg_decode_ac_high(
     let mut sgn_store: Vec<u8> = try_zeroed_vec(bc)?;
     let mut zdstls: Vec<u8> = try_zeroed_vec(bc)?;
     zdstls.copy_from_slice(&coeffs.zdstdata[cmp][..bc]);
-
-    let eob_x = &mut coeffs.eobxhigh[cmp][..bc];
-    let eob_y = &mut coeffs.eobyhigh[cmp][..bc];
-    eob_x.fill(0);
-    eob_y.fill(0);
+    let mut remaining_nonzero = zdstls.iter().filter(|&&z| z != 0).count();
 
     let zsrt = coeffs.zsrtscan[cmp];
-    let bands = &mut coeffs.colldata[cmp];
+    coeffs.eobxhigh[cmp][..bc].fill(0);
+    coeffs.eobyhigh[cmp][..bc].fill(0);
 
     for &z in &zsrt[1..64] {
         let bpos = usize::from(z);
@@ -658,61 +872,118 @@ fn pjg_decode_ac_high(
         if b_x == 0 || b_y == 0 {
             continue;
         }
+        if remaining_nonzero == 0 {
+            break;
+        }
 
         absv_store.fill(0);
         sgn_store.fill(0);
 
-        let band = &mut bands[bpos][..bc];
         let max_val = geom.max_v(cmp, bpos);
         let max_len = bitlen_1024p(max_val);
+
+        let band = &mut coeffs.colldata[cmp][bpos * bc..(bpos + 1) * bc];
+        let eob_x = &mut coeffs.eobxhigh[cmp][..bc];
+        let eob_y = &mut coeffs.eobyhigh[cmp][..bc];
 
         let mut dpos = 0usize;
         let mut p_y = 0usize;
         while dpos < bc {
             let row_w = w.min(bc - dpos);
-            for p_x in 0..row_w {
-                if zdstls[dpos] != 0 {
-                    let r_x = w - (p_x + 1);
-                    let snum = i32::from(segm_tab[usize::from(zdstls[dpos] & 63)]);
-                    let ctx_avr = pjg_aavrg_context(&absv_store, w, dpos, p_y, p_x, r_x);
-                    let ctx_len = bitlen_1024p(ctx_avr);
-                    mod_len.shift_context(ctx_len)?;
-                    mod_len.shift_context(snum)?;
-                    mod_len.exclude_symbols(max_len);
+            if p_y >= 2 && row_w == w && w >= 4 {
+                let row_start = dpos;
+                let (prev_rows, curr_slice) = absv_store.split_at_mut(row_start);
+                let prev2 = &prev_rows[row_start - 2 * w..row_start - w];
+                let prev1 = &prev_rows[row_start - w..row_start];
+                let curr_row = &mut curr_slice[..w];
 
-                    let clen = i32::from(mod_len.decode(dec)?);
-                    if clen != 0 {
-                        let mut absv = 1i32;
-                        for bp in (0..=(clen - 2)).rev() {
-                            mod_res.shift_context(snum)?;
-                            mod_res.shift_context(bp)?;
-                            let bt = mod_res.decode(dec)?;
-                            absv = (absv << 1) | i32::from(bt);
-                        }
-                        let mut ctx_sgn = if p_x > 0 {
-                            i32::from(sgn_store[dpos - 1])
+                for p_x in 0..w {
+                    let cur_dpos = row_start + p_x;
+                    if zdstls[cur_dpos] != 0 {
+                        let snum = i32::from(segm_tab[usize::from(zdstls[cur_dpos] & 63)]);
+                        let ctx_avr = if p_x >= 2 && p_x + 1 < w {
+                            pjg_aavrg_interior(prev2, prev1, curr_row, p_x)
+                        } else if p_x == 0 {
+                            let s = u32::from(prev2[0]) * ABS_CTX_WEIGHTS[0]
+                                + u32::from(prev1[0]) * ABS_CTX_WEIGHTS[2]
+                                + u32::from(prev1[1]) * ABS_CTX_WEIGHTS[3];
+                            const SUM0: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[3];
+                            ((s + (SUM0 / 2)) / SUM0) as i32
+                        } else if p_x == 1 {
+                            let s = u32::from(prev2[1]) * ABS_CTX_WEIGHTS[0]
+                                + u32::from(prev1[0]) * ABS_CTX_WEIGHTS[1]
+                                + u32::from(prev1[1]) * ABS_CTX_WEIGHTS[2]
+                                + u32::from(prev1[2]) * ABS_CTX_WEIGHTS[3]
+                                + u32::from(curr_row[0]) * ABS_CTX_WEIGHTS[5];
+                            const SUM1: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[1] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[3] + ABS_CTX_WEIGHTS[5];
+                            ((s + (SUM1 / 2)) / SUM1) as i32
                         } else {
-                            0
+                            let s = u32::from(prev2[p_x]) * ABS_CTX_WEIGHTS[0]
+                                + u32::from(prev1[p_x - 1]) * ABS_CTX_WEIGHTS[1]
+                                + u32::from(prev1[p_x]) * ABS_CTX_WEIGHTS[2]
+                                + u32::from(curr_row[p_x - 2]) * ABS_CTX_WEIGHTS[4]
+                                + u32::from(curr_row[p_x - 1]) * ABS_CTX_WEIGHTS[5];
+                            const SUML: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[1] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[4] + ABS_CTX_WEIGHTS[5];
+                            ((s + (SUML / 2)) / SUML) as i32
                         };
-                        if p_y > 0 {
-                            ctx_sgn += 3 * i32::from(sgn_store[dpos - w]);
-                        }
-                        mod_sgn.shift_context(ctx_sgn)?;
-                        let sgn = mod_sgn.decode(dec)?;
-
-                        band[dpos] = if sgn == 0 { absv as i16 } else { -(absv as i16) };
-                        absv_store[dpos] = absv as u16;
-                        sgn_store[dpos] = sgn + 1;
-                        zdstls[dpos] -= 1;
-                        if b_x > eob_x[dpos] {
-                            eob_x[dpos] = b_x;
-                        }
-                        if b_y > eob_y[dpos] {
-                            eob_y[dpos] = b_y;
-                        }
+                        decode_ac_high_cell(
+                            ctx_avr,
+                            snum,
+                            max_len,
+                            b_x,
+                            b_y,
+                            cur_dpos,
+                            p_x,
+                            p_y,
+                            w,
+                            &mut mod_len,
+                            &mut mod_res,
+                            &mut mod_sgn,
+                            dec,
+                            &mut band[cur_dpos],
+                            &mut sgn_store,
+                            &mut zdstls[cur_dpos],
+                            &mut eob_x[cur_dpos],
+                            &mut eob_y[cur_dpos],
+                            &mut curr_row[p_x],
+                            &mut remaining_nonzero,
+                        )?;
                     }
                 }
-                dpos += 1;
+                dpos = row_start + w;
+            } else {
+                for p_x in 0..row_w {
+                    if zdstls[dpos] != 0 {
+                        let r_x = w - (p_x + 1);
+                        let snum = i32::from(segm_tab[usize::from(zdstls[dpos] & 63)]);
+                        let ctx_avr = pjg_aavrg_context(&absv_store, w, dpos, p_y, p_x, r_x);
+                        let mut dummy_absv = 0u16;
+                        decode_ac_high_cell(
+                            ctx_avr,
+                            snum,
+                            max_len,
+                            b_x,
+                            b_y,
+                            dpos,
+                            p_x,
+                            p_y,
+                            w,
+                            &mut mod_len,
+                            &mut mod_res,
+                            &mut mod_sgn,
+                            dec,
+                            &mut band[dpos],
+                            &mut sgn_store,
+                            &mut zdstls[dpos],
+                            &mut eob_x[dpos],
+                            &mut eob_y[dpos],
+                            &mut dummy_absv,
+                            &mut remaining_nonzero,
+                        )?;
+                        absv_store[dpos] = dummy_absv;
+                    }
+                    dpos += 1;
+                }
             }
             p_y += 1;
         }
@@ -736,24 +1007,39 @@ fn pjg_encode_ac_low(
     let nois_trs = i32::from(settings.nois_trs[cmp]);
 
     let mut mod_len = ModelS::new(11, segm_cnt.max(11), 2, 255)?;
-    let mut mod_res = ModelB::new(1 << 4, 2, 255, -1)?;
+    let mut mod_res = FlatModelB2::new(16, 255)?;
     let mut mod_top = ModelB::new(
         if nois_trs > 4 { 1 << nois_trs } else { 1 << 4 },
         3,
         255,
         16,
     )?;
-    let mut mod_sgn = ModelB::new(11, 1, 255, -1)?;
+    let mut mod_sgn = FlatModelB1::<11>::new(255)?;
 
     let bc = geom.cmpnfo[cmp].bc;
     let w = geom.cmpnfo[cmp].bch;
+    let recip = recip_table();
+
+    let mut rem_x = coeffs.zdstxlow[cmp][..bc].iter().filter(|&&z| z != 0).count();
+    let mut rem_y = coeffs.zdstylow[cmp][..bc].iter().filter(|&&z| z != 0).count();
 
     for i in 2..16 {
+        if rem_x == 0 && rem_y == 0 {
+            break;
+        }
         let b_x = if i % 2 == 0 { i / 2 } else { 0 };
         let b_y = if i % 2 == 1 { i / 2 } else { 0 };
-        let bpos = usize::from(ZIGZAG[b_x + 8 * b_y]);
         let check_x = b_x == 0;
+        let dir_rem = if check_x { &mut rem_y } else { &mut rem_x };
+        if *dir_rem == 0 {
+            mod_len.flush_model();
+            mod_res.flush_model();
+            mod_top.flush_model();
+            mod_sgn.flush_model();
+            continue;
+        }
 
+        let bpos = usize::from(ZIGZAG[b_x + 8 * b_y]);
         let mut zpos_arr = [0usize; 8];
         let mut pred_cf = [0i32; 8];
         if check_x {
@@ -770,17 +1056,18 @@ fn pjg_encode_ac_low(
             }
         }
         let neighbor_off = if check_x { 1 } else { w };
+        let q0 = geom.quant(cmp, bpos);
 
-        let bands = &coeffs.colldata[cmp];
-        let band_b0 = &bands[bpos][..bc];
+        let flat = &coeffs.colldata[cmp];
+        let band_b0 = &flat[bpos * bc..(bpos + 1) * bc];
         let coeffs_hi: [&[i16]; 7] = [
-            &bands[zpos_arr[1]][..bc],
-            &bands[zpos_arr[2]][..bc],
-            &bands[zpos_arr[3]][..bc],
-            &bands[zpos_arr[4]][..bc],
-            &bands[zpos_arr[5]][..bc],
-            &bands[zpos_arr[6]][..bc],
-            &bands[zpos_arr[7]][..bc],
+            &flat[zpos_arr[1] * bc..(zpos_arr[1] + 1) * bc],
+            &flat[zpos_arr[2] * bc..(zpos_arr[2] + 1) * bc],
+            &flat[zpos_arr[3] * bc..(zpos_arr[3] + 1) * bc],
+            &flat[zpos_arr[4] * bc..(zpos_arr[4] + 1) * bc],
+            &flat[zpos_arr[5] * bc..(zpos_arr[5] + 1) * bc],
+            &flat[zpos_arr[6] * bc..(zpos_arr[6] + 1) * bc],
+            &flat[zpos_arr[7] * bc..(zpos_arr[7] + 1) * bc],
         ];
         let zdstls = if check_x {
             &mut coeffs.zdstylow[cmp][..bc]
@@ -807,15 +1094,14 @@ fn pjg_encode_ac_low(
                     let has_nbr = if check_x { p_x > 0 } else { p_y > 0 };
                     let ctx_lak = if has_nbr {
                         let nbr_b0 = band_b0[dpos - neighbor_off];
-                        pjg_lakh_context(nbr_b0, &coeffs_hi, neighbor_off, &pred_cf, dpos)
+                        pjg_lakh_context(nbr_b0, &coeffs_hi, neighbor_off, &pred_cf, dpos, q0, recip)
                     } else {
                         0
                     };
                     let ctx_lak = clamped_i32(max_valn, max_valp, ctx_lak);
                     let ctx_len = bitlen_2048n(ctx_lak);
 
-                    mod_len.shift_context(ctx_len)?;
-                    mod_len.shift_context(zdst_cur)?;
+                    mod_len.select_context_2(ctx_len, zdst_cur)?;
                     mod_len.exclude_symbols(max_len);
 
                     let cval = band_b0[dpos];
@@ -824,7 +1110,7 @@ fn pjg_encode_ac_low(
                     } else {
                         let absv = abs_val_i16(cval);
                         let clen = bitlen_2048n(absv);
-                        let sgn = if cval > 0 { 0i32 } else { 1i32 };
+                        let sgn = u8::from(cval <= 0);
                         mod_len.encode(enc, clen)?;
 
                         let mut bp = clen - 2;
@@ -850,15 +1136,15 @@ fn pjg_encode_ac_low(
                             bp -= 1;
                         }
                         while bp >= 0 {
-                            mod_res.shift_context(zdst_cur)?;
-                            mod_res.shift_context(bp)?;
                             let bt = bit_n_i32(absv, bp as u32);
-                            mod_res.encode(enc, i32::from(bt))?;
+                            mod_res.encode_ctx(enc, zdst_cur, bp, bt)?;
                             bp -= 1;
                         }
-                        mod_sgn.shift_context(ctx_sgn)?;
-                        mod_sgn.encode(enc, sgn)?;
+                        mod_sgn.encode_ctx(enc, ctx_sgn, sgn)?;
                         zdstls[dpos] -= 1;
+                        if zdstls[dpos] == 0 {
+                            *dir_rem -= 1;
+                        }
                     }
                 }
                 dpos += 1;
@@ -886,24 +1172,39 @@ fn pjg_decode_ac_low(
     let nois_trs = i32::from(settings.nois_trs[cmp]);
 
     let mut mod_len = ModelS::new(11, segm_cnt.max(11), 2, 255)?;
-    let mut mod_res = ModelB::new(1 << 4, 2, 255, -1)?;
+    let mut mod_res = FlatModelB2::new(16, 255)?;
     let mut mod_top = ModelB::new(
         if nois_trs > 4 { 1 << nois_trs } else { 1 << 4 },
         3,
         255,
         16,
     )?;
-    let mut mod_sgn = ModelB::new(11, 1, 255, -1)?;
+    let mut mod_sgn = FlatModelB1::<11>::new(255)?;
 
     let bc = geom.cmpnfo[cmp].bc;
     let w = geom.cmpnfo[cmp].bch;
+    let recip = recip_table();
+
+    let mut rem_x = coeffs.zdstxlow[cmp][..bc].iter().filter(|&&z| z != 0).count();
+    let mut rem_y = coeffs.zdstylow[cmp][..bc].iter().filter(|&&z| z != 0).count();
 
     for i in 2..16 {
+        if rem_x == 0 && rem_y == 0 {
+            break;
+        }
         let b_x = if i % 2 == 0 { i / 2 } else { 0 };
         let b_y = if i % 2 == 1 { i / 2 } else { 0 };
-        let bpos = usize::from(ZIGZAG[b_x + 8 * b_y]);
         let check_x = b_x == 0;
+        let dir_rem = if check_x { &mut rem_y } else { &mut rem_x };
+        if *dir_rem == 0 {
+            mod_len.flush_model();
+            mod_res.flush_model();
+            mod_top.flush_model();
+            mod_sgn.flush_model();
+            continue;
+        }
 
+        let bpos = usize::from(ZIGZAG[b_x + 8 * b_y]);
         let mut zpos_arr = [0usize; 8];
         let mut pred_cf = [0i32; 8];
         if check_x {
@@ -920,102 +1221,100 @@ fn pjg_decode_ac_low(
             }
         }
         let neighbor_off = if check_x { 1 } else { w };
+        let q0 = geom.quant(cmp, bpos);
 
-        // Move target band vec out temporarily so k=1..7 interior bands can be borrowed immutably.
-        let mut target_band = std::mem::take(&mut coeffs.colldata[cmp][bpos]);
-        let res = (|| -> Result<(), CodecError> {
-            let bands = &coeffs.colldata[cmp];
-            let coeffs_hi: [&[i16]; 7] = [
-                &bands[zpos_arr[1]][..bc],
-                &bands[zpos_arr[2]][..bc],
-                &bands[zpos_arr[3]][..bc],
-                &bands[zpos_arr[4]][..bc],
-                &bands[zpos_arr[5]][..bc],
-                &bands[zpos_arr[6]][..bc],
-                &bands[zpos_arr[7]][..bc],
-            ];
-            let zdstls = if check_x {
-                &mut coeffs.zdstylow[cmp][..bc]
-            } else {
-                &mut coeffs.zdstxlow[cmp][..bc]
-            };
+        let max_valp = geom.max_v(cmp, bpos);
+        let max_valn = -max_valp;
+        let max_len = bitlen_1024p(max_valp);
+        let thrs_bp = if max_len > nois_trs {
+            max_len - nois_trs
+        } else {
+            0
+        };
 
-            let max_valp = geom.max_v(cmp, bpos);
-            let max_valn = -max_valp;
-            let max_len = bitlen_1024p(max_valp);
-            let thrs_bp = if max_len > nois_trs {
-                max_len - nois_trs
-            } else {
-                0
-            };
+        let split = (bpos + 1) * bc;
+        let (lo, higher_flat) = coeffs.colldata[cmp].split_at_mut(split);
+        let target_band = &mut lo[bpos * bc..];
+        let hi_slice = |zpos: usize| -> &[i16] {
+            let off = (zpos - (bpos + 1)) * bc;
+            &higher_flat[off..off + bc]
+        };
+        let coeffs_hi: [&[i16]; 7] = [
+            hi_slice(zpos_arr[1]),
+            hi_slice(zpos_arr[2]),
+            hi_slice(zpos_arr[3]),
+            hi_slice(zpos_arr[4]),
+            hi_slice(zpos_arr[5]),
+            hi_slice(zpos_arr[6]),
+            hi_slice(zpos_arr[7]),
+        ];
+        let zdstls = if check_x {
+            &mut coeffs.zdstylow[cmp][..bc]
+        } else {
+            &mut coeffs.zdstxlow[cmp][..bc]
+        };
 
-            let mut dpos = 0usize;
-            let mut p_y = 0usize;
-            while dpos < bc {
-                let row_w = w.min(bc - dpos);
-                for p_x in 0..row_w {
-                    let zdst_cur = i32::from(zdstls[dpos]);
-                    if zdst_cur != 0 {
-                        let has_nbr = if check_x { p_x > 0 } else { p_y > 0 };
-                        let ctx_lak = if has_nbr {
-                            let nbr_b0 = target_band[dpos - neighbor_off];
-                            pjg_lakh_context(nbr_b0, &coeffs_hi, neighbor_off, &pred_cf, dpos)
-                        } else {
+        let mut dpos = 0usize;
+        let mut p_y = 0usize;
+        while dpos < bc {
+            let row_w = w.min(bc - dpos);
+            for p_x in 0..row_w {
+                let zdst_cur = i32::from(zdstls[dpos]);
+                if zdst_cur != 0 {
+                    let has_nbr = if check_x { p_x > 0 } else { p_y > 0 };
+                    let ctx_lak = if has_nbr {
+                        let nbr_b0 = target_band[dpos - neighbor_off];
+                        pjg_lakh_context(nbr_b0, &coeffs_hi, neighbor_off, &pred_cf, dpos, q0, recip)
+                    } else {
+                        0
+                    };
+                    let ctx_lak = clamped_i32(max_valn, max_valp, ctx_lak);
+                    let ctx_len = bitlen_2048n(ctx_lak);
+
+                    mod_len.select_context_2(ctx_len, zdst_cur)?;
+                    mod_len.exclude_symbols(max_len);
+
+                    let clen = i32::from(mod_len.decode(dec)?);
+                    if clen != 0 {
+                        let mut bp = clen - 2;
+                        let mut ctx_res = if bp >= thrs_bp { 1i32 } else { 0i32 };
+                        let ctx_abs = abs_val_i32(ctx_lak);
+                        let ctx_sgn = if ctx_lak == 0 {
                             0
+                        } else if ctx_lak > 0 {
+                            1
+                        } else {
+                            2
                         };
-                        let ctx_lak = clamped_i32(max_valn, max_valp, ctx_lak);
-                        let ctx_len = bitlen_2048n(ctx_lak);
 
-                        mod_len.shift_context(ctx_len)?;
-                        mod_len.shift_context(zdst_cur)?;
-                        mod_len.exclude_symbols(max_len);
-
-                        let clen = i32::from(mod_len.decode(dec)?);
-                        if clen != 0 {
-                            let mut bp = clen - 2;
-                            let mut ctx_res = if bp >= thrs_bp { 1i32 } else { 0i32 };
-                            let ctx_abs = abs_val_i32(ctx_lak);
-                            let ctx_sgn = if ctx_lak == 0 {
-                                0
-                            } else if ctx_lak > 0 {
-                                1
-                            } else {
-                                2
-                            };
-
-                            while bp >= thrs_bp {
-                                mod_top.select_context_3(
-                                    ctx_abs >> (thrs_bp as u32),
-                                    ctx_res,
-                                    clen - thrs_bp,
-                                )?;
-                                let bt = mod_top.decode(dec)?;
-                                ctx_res = (ctx_res << 1) | i32::from(bt);
-                                bp -= 1;
-                            }
-                            let mut absv = if ctx_res == 0 { 1i32 } else { ctx_res };
-                            while bp >= 0 {
-                                mod_res.shift_context(zdst_cur)?;
-                                mod_res.shift_context(bp)?;
-                                let bt = mod_res.decode(dec)?;
-                                absv = (absv << 1) | i32::from(bt);
-                                bp -= 1;
-                            }
-                            mod_sgn.shift_context(ctx_sgn)?;
-                            let sgn = mod_sgn.decode(dec)?;
-                            target_band[dpos] =
-                                if sgn == 0 { absv as i16 } else { -(absv as i16) };
-                            zdstls[dpos] -= 1;
+                        while bp >= thrs_bp {
+                            mod_top.select_context_3(
+                                ctx_abs >> (thrs_bp as u32),
+                                ctx_res,
+                                clen - thrs_bp,
+                            )?;
+                            let bt = mod_top.decode(dec)?;
+                            ctx_res = (ctx_res << 1) | i32::from(bt);
+                            bp -= 1;
+                        }
+                        let mut absv = if ctx_res == 0 { 1i32 } else { ctx_res };
+                        while bp >= 0 {
+                            let bt = mod_res.decode_ctx(dec, zdst_cur, bp)?;
+                            absv = (absv << 1) | i32::from(bt);
+                            bp -= 1;
+                        }
+                        let sgn = mod_sgn.decode_ctx(dec, ctx_sgn)?;
+                        target_band[dpos] = if sgn == 0 { absv as i16 } else { -(absv as i16) };
+                        zdstls[dpos] -= 1;
+                        if zdstls[dpos] == 0 {
+                            *dir_rem -= 1;
                         }
                     }
-                    dpos += 1;
                 }
-                p_y += 1;
+                dpos += 1;
             }
-            Ok(())
-        })();
-        coeffs.colldata[cmp][bpos] = target_band;
-        res?;
+            p_y += 1;
+        }
 
         mod_len.flush_model();
         mod_res.flush_model();
@@ -1023,6 +1322,67 @@ fn pjg_decode_ac_low(
         mod_sgn.flush_model();
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn encode_dc_cell(
+    ctx_avr: i32,
+    snum: i32,
+    cval: i16,
+    mod_len: &mut ModelS,
+    mod_res: &mut FlatModelB2,
+    mod_sgn: &mut FlatModelB0,
+    enc: &mut ArithmeticEncoder,
+    absv_out: &mut u16,
+) -> Result<(), CodecError> {
+    let ctx_len = bitlen_1024p(ctx_avr);
+    mod_len.select_context_2(ctx_len, snum)?;
+
+    if cval == 0 {
+        mod_len.encode(enc, 0)?;
+    } else {
+        let absv = abs_val_i16(cval);
+        let clen = bitlen_1024p(absv);
+        let sgn = u8::from(cval <= 0);
+        mod_len.encode(enc, clen)?;
+        for bp in (0..=(clen - 2)).rev() {
+            let bt = bit_n_i32(absv, bp as u32);
+            mod_res.encode_ctx(enc, snum, bp, bt)?;
+        }
+        mod_sgn.encode(enc, sgn)?;
+        *absv_out = absv as u16;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn decode_dc_cell(
+    ctx_avr: i32,
+    snum: i32,
+    mod_len: &mut ModelS,
+    mod_res: &mut FlatModelB2,
+    mod_sgn: &mut FlatModelB0,
+    dec: &mut ArithmeticDecoder<'_>,
+    dc_slot: &mut i16,
+    absv_out: &mut u16,
+) -> Result<(), CodecError> {
+    let ctx_len = bitlen_1024p(ctx_avr);
+    mod_len.select_context_2(ctx_len, snum)?;
+
+    let clen = i32::from(mod_len.decode(dec)?);
+    if clen != 0 {
+        let mut absv = 1i32;
+        for bp in (0..=(clen - 2)).rev() {
+            let bt = mod_res.decode_ctx(dec, snum, bp)?;
+            absv = (absv << 1) | i32::from(bt);
+        }
+        let sgn = mod_sgn.decode(dec)?;
+        *dc_slot = if sgn == 0 { absv as i16 } else { -(absv as i16) };
+        *absv_out = absv as u16;
+    }
     Ok(())
 }
 
@@ -1040,46 +1400,86 @@ fn pjg_encode_dc(
     let max_len = bitlen_1024p(max_val);
 
     let mut mod_len = ModelS::new(max_len + 1, segm_cnt.max(max_len + 1), 2, 255)?;
-    let mut mod_res = ModelB::new(segm_cnt.max(16), 2, 255, -1)?;
-    let mut mod_sgn = ModelB::new(1, 0, 255, -1)?;
+    let mut mod_res = FlatModelB2::new(segm_cnt as usize, 255)?;
+    let mut mod_sgn = FlatModelB0::new(255)?;
 
     let bc = geom.cmpnfo[cmp].bc;
     let w = geom.cmpnfo[cmp].bch;
 
     let mut absv_store: Vec<u16> = try_zeroed_vec(bc)?;
-    let dc_band = &coeffs.colldata[cmp][0][..bc];
+    let dc_band = coeffs.band(cmp, 0, bc);
     let zdstls = &coeffs.zdstdata[cmp][..bc];
 
     let mut dpos = 0usize;
     let mut p_y = 0usize;
     while dpos < bc {
         let row_w = w.min(bc - dpos);
-        for p_x in 0..row_w {
-            let r_x = w - (p_x + 1);
-            let snum = i32::from(segm_tab[usize::from(zdstls[dpos] & 63)]);
-            let ctx_avr = pjg_aavrg_context(&absv_store, w, dpos, p_y, p_x, r_x);
-            let ctx_len = bitlen_1024p(ctx_avr);
-            mod_len.shift_context(ctx_len)?;
-            mod_len.shift_context(snum)?;
+        if p_y >= 2 && row_w == w && w >= 4 {
+            let row_start = dpos;
+            let (prev_rows, curr_slice) = absv_store.split_at_mut(row_start);
+            let prev2 = &prev_rows[row_start - 2 * w..row_start - w];
+            let prev1 = &prev_rows[row_start - w..row_start];
+            let curr_row = &mut curr_slice[..w];
 
-            let cval = dc_band[dpos];
-            if cval == 0 {
-                mod_len.encode(enc, 0)?;
-            } else {
-                let absv = abs_val_i16(cval);
-                let clen = bitlen_1024p(absv);
-                let sgn = if cval > 0 { 0i32 } else { 1i32 };
-                mod_len.encode(enc, clen)?;
-                for bp in (0..=(clen - 2)).rev() {
-                    mod_res.shift_context(snum)?;
-                    mod_res.shift_context(bp)?;
-                    let bt = bit_n_i32(absv, bp as u32);
-                    mod_res.encode(enc, i32::from(bt))?;
-                }
-                mod_sgn.encode(enc, sgn)?;
-                absv_store[dpos] = absv as u16;
+            for p_x in 0..w {
+                let cur_dpos = row_start + p_x;
+                let snum = i32::from(segm_tab[usize::from(zdstls[cur_dpos] & 63)]);
+                let ctx_avr = if p_x >= 2 && p_x + 1 < w {
+                    pjg_aavrg_interior(prev2, prev1, curr_row, p_x)
+                } else if p_x == 0 {
+                    let s = u32::from(prev2[0]) * ABS_CTX_WEIGHTS[0]
+                        + u32::from(prev1[0]) * ABS_CTX_WEIGHTS[2]
+                        + u32::from(prev1[1]) * ABS_CTX_WEIGHTS[3];
+                    const SUM0: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[3];
+                    ((s + (SUM0 / 2)) / SUM0) as i32
+                } else if p_x == 1 {
+                    let s = u32::from(prev2[1]) * ABS_CTX_WEIGHTS[0]
+                        + u32::from(prev1[0]) * ABS_CTX_WEIGHTS[1]
+                        + u32::from(prev1[1]) * ABS_CTX_WEIGHTS[2]
+                        + u32::from(prev1[2]) * ABS_CTX_WEIGHTS[3]
+                        + u32::from(curr_row[0]) * ABS_CTX_WEIGHTS[5];
+                    const SUM1: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[1] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[3] + ABS_CTX_WEIGHTS[5];
+                    ((s + (SUM1 / 2)) / SUM1) as i32
+                } else {
+                    let s = u32::from(prev2[p_x]) * ABS_CTX_WEIGHTS[0]
+                        + u32::from(prev1[p_x - 1]) * ABS_CTX_WEIGHTS[1]
+                        + u32::from(prev1[p_x]) * ABS_CTX_WEIGHTS[2]
+                        + u32::from(curr_row[p_x - 2]) * ABS_CTX_WEIGHTS[4]
+                        + u32::from(curr_row[p_x - 1]) * ABS_CTX_WEIGHTS[5];
+                    const SUML: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[1] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[4] + ABS_CTX_WEIGHTS[5];
+                    ((s + (SUML / 2)) / SUML) as i32
+                };
+                encode_dc_cell(
+                    ctx_avr,
+                    snum,
+                    dc_band[cur_dpos],
+                    &mut mod_len,
+                    &mut mod_res,
+                    &mut mod_sgn,
+                    enc,
+                    &mut curr_row[p_x],
+                )?;
             }
-            dpos += 1;
+            dpos = row_start + w;
+        } else {
+            for p_x in 0..row_w {
+                let r_x = w - (p_x + 1);
+                let snum = i32::from(segm_tab[usize::from(zdstls[dpos] & 63)]);
+                let ctx_avr = pjg_aavrg_context(&absv_store, w, dpos, p_y, p_x, r_x);
+                let mut dummy_absv = 0u16;
+                encode_dc_cell(
+                    ctx_avr,
+                    snum,
+                    dc_band[dpos],
+                    &mut mod_len,
+                    &mut mod_res,
+                    &mut mod_sgn,
+                    enc,
+                    &mut dummy_absv,
+                )?;
+                absv_store[dpos] = dummy_absv;
+                dpos += 1;
+            }
         }
         p_y += 1;
     }
@@ -1101,42 +1501,86 @@ fn pjg_decode_dc(
     let max_len = bitlen_1024p(max_val);
 
     let mut mod_len = ModelS::new(max_len + 1, segm_cnt.max(max_len + 1), 2, 255)?;
-    let mut mod_res = ModelB::new(segm_cnt.max(16), 2, 255, -1)?;
-    let mut mod_sgn = ModelB::new(1, 0, 255, -1)?;
+    let mut mod_res = FlatModelB2::new(segm_cnt as usize, 255)?;
+    let mut mod_sgn = FlatModelB0::new(255)?;
 
     let bc = geom.cmpnfo[cmp].bc;
     let w = geom.cmpnfo[cmp].bch;
 
     let mut absv_store: Vec<u16> = try_zeroed_vec(bc)?;
-    let dc_band = &mut coeffs.colldata[cmp][0][..bc];
+    let dc_band = &mut coeffs.colldata[cmp][..bc];
     let zdstls = &coeffs.zdstdata[cmp][..bc];
 
     let mut dpos = 0usize;
     let mut p_y = 0usize;
     while dpos < bc {
         let row_w = w.min(bc - dpos);
-        for p_x in 0..row_w {
-            let r_x = w - (p_x + 1);
-            let snum = i32::from(segm_tab[usize::from(zdstls[dpos] & 63)]);
-            let ctx_avr = pjg_aavrg_context(&absv_store, w, dpos, p_y, p_x, r_x);
-            let ctx_len = bitlen_1024p(ctx_avr);
-            mod_len.shift_context(ctx_len)?;
-            mod_len.shift_context(snum)?;
+        if p_y >= 2 && row_w == w && w >= 4 {
+            let row_start = dpos;
+            let (prev_rows, curr_slice) = absv_store.split_at_mut(row_start);
+            let prev2 = &prev_rows[row_start - 2 * w..row_start - w];
+            let prev1 = &prev_rows[row_start - w..row_start];
+            let curr_row = &mut curr_slice[..w];
 
-            let clen = i32::from(mod_len.decode(dec)?);
-            if clen != 0 {
-                let mut absv = 1i32;
-                for bp in (0..=(clen - 2)).rev() {
-                    mod_res.shift_context(snum)?;
-                    mod_res.shift_context(bp)?;
-                    let bt = mod_res.decode(dec)?;
-                    absv = (absv << 1) | i32::from(bt);
-                }
-                let sgn = mod_sgn.decode(dec)?;
-                dc_band[dpos] = if sgn == 0 { absv as i16 } else { -(absv as i16) };
-                absv_store[dpos] = absv as u16;
+            for p_x in 0..w {
+                let cur_dpos = row_start + p_x;
+                let snum = i32::from(segm_tab[usize::from(zdstls[cur_dpos] & 63)]);
+                let ctx_avr = if p_x >= 2 && p_x + 1 < w {
+                    pjg_aavrg_interior(prev2, prev1, curr_row, p_x)
+                } else if p_x == 0 {
+                    let s = u32::from(prev2[0]) * ABS_CTX_WEIGHTS[0]
+                        + u32::from(prev1[0]) * ABS_CTX_WEIGHTS[2]
+                        + u32::from(prev1[1]) * ABS_CTX_WEIGHTS[3];
+                    const SUM0: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[3];
+                    ((s + (SUM0 / 2)) / SUM0) as i32
+                } else if p_x == 1 {
+                    let s = u32::from(prev2[1]) * ABS_CTX_WEIGHTS[0]
+                        + u32::from(prev1[0]) * ABS_CTX_WEIGHTS[1]
+                        + u32::from(prev1[1]) * ABS_CTX_WEIGHTS[2]
+                        + u32::from(prev1[2]) * ABS_CTX_WEIGHTS[3]
+                        + u32::from(curr_row[0]) * ABS_CTX_WEIGHTS[5];
+                    const SUM1: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[1] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[3] + ABS_CTX_WEIGHTS[5];
+                    ((s + (SUM1 / 2)) / SUM1) as i32
+                } else {
+                    let s = u32::from(prev2[p_x]) * ABS_CTX_WEIGHTS[0]
+                        + u32::from(prev1[p_x - 1]) * ABS_CTX_WEIGHTS[1]
+                        + u32::from(prev1[p_x]) * ABS_CTX_WEIGHTS[2]
+                        + u32::from(curr_row[p_x - 2]) * ABS_CTX_WEIGHTS[4]
+                        + u32::from(curr_row[p_x - 1]) * ABS_CTX_WEIGHTS[5];
+                    const SUML: u32 = ABS_CTX_WEIGHTS[0] + ABS_CTX_WEIGHTS[1] + ABS_CTX_WEIGHTS[2] + ABS_CTX_WEIGHTS[4] + ABS_CTX_WEIGHTS[5];
+                    ((s + (SUML / 2)) / SUML) as i32
+                };
+                decode_dc_cell(
+                    ctx_avr,
+                    snum,
+                    &mut mod_len,
+                    &mut mod_res,
+                    &mut mod_sgn,
+                    dec,
+                    &mut dc_band[cur_dpos],
+                    &mut curr_row[p_x],
+                )?;
             }
-            dpos += 1;
+            dpos = row_start + w;
+        } else {
+            for p_x in 0..row_w {
+                let r_x = w - (p_x + 1);
+                let snum = i32::from(segm_tab[usize::from(zdstls[dpos] & 63)]);
+                let ctx_avr = pjg_aavrg_context(&absv_store, w, dpos, p_y, p_x, r_x);
+                let mut dummy_absv = 0u16;
+                decode_dc_cell(
+                    ctx_avr,
+                    snum,
+                    &mut mod_len,
+                    &mut mod_res,
+                    &mut mod_sgn,
+                    dec,
+                    &mut dc_band[dpos],
+                    &mut dummy_absv,
+                )?;
+                absv_store[dpos] = dummy_absv;
+                dpos += 1;
+            }
         }
         p_y += 1;
     }
@@ -1180,88 +1624,41 @@ fn pjg_decode_generic(
 }
 
 #[inline(always)]
-fn idct_8x1_with_dc(bands: &[Vec<i16>; 64], w: &[i32; 8], dpos: usize) -> i32 {
-    i32::from(bands[0][dpos]) * w[0]
-        + i32::from(bands[1][dpos]) * w[1]
-        + i32::from(bands[5][dpos]) * w[2]
-        + i32::from(bands[6][dpos]) * w[3]
-        + i32::from(bands[14][dpos]) * w[4]
-        + i32::from(bands[15][dpos]) * w[5]
-        + i32::from(bands[27][dpos]) * w[6]
-        + i32::from(bands[28][dpos]) * w[7]
+fn idct_ac_dot(bands: &[&[i16]; 7], w: &[i32; 8], dpos: usize) -> i32 {
+    i32::from(bands[0][dpos]) * w[1]
+        + i32::from(bands[1][dpos]) * w[2]
+        + i32::from(bands[2][dpos]) * w[3]
+        + i32::from(bands[3][dpos]) * w[4]
+        + i32::from(bands[4][dpos]) * w[5]
+        + i32::from(bands[5][dpos]) * w[6]
+        + i32::from(bands[6][dpos]) * w[7]
 }
 
 #[inline(always)]
-fn idct_8x1_ac_only(bands: &[Vec<i16>; 64], w: &[i32; 8], dpos: usize) -> i32 {
-    i32::from(bands[1][dpos]) * w[1]
-        + i32::from(bands[5][dpos]) * w[2]
-        + i32::from(bands[6][dpos]) * w[3]
-        + i32::from(bands[14][dpos]) * w[4]
-        + i32::from(bands[15][dpos]) * w[5]
-        + i32::from(bands[27][dpos]) * w[6]
-        + i32::from(bands[28][dpos]) * w[7]
+fn idct_with_dc(dc: &[i16], bands: &[&[i16]; 7], w: &[i32; 8], dpos: usize) -> i32 {
+    i32::from(dc[dpos]) * w[0] + idct_ac_dot(bands, w, dpos)
 }
 
 #[inline(always)]
-fn idct_1x8_with_dc(bands: &[Vec<i16>; 64], w: &[i32; 8], dpos: usize) -> i32 {
-    i32::from(bands[0][dpos]) * w[0]
-        + i32::from(bands[2][dpos]) * w[1]
-        + i32::from(bands[3][dpos]) * w[2]
-        + i32::from(bands[9][dpos]) * w[3]
-        + i32::from(bands[10][dpos]) * w[4]
-        + i32::from(bands[20][dpos]) * w[5]
-        + i32::from(bands[21][dpos]) * w[6]
-        + i32::from(bands[35][dpos]) * w[7]
-}
-
-#[inline(always)]
-fn idct_1x8_ac_only(bands: &[Vec<i16>; 64], w: &[i32; 8], dpos: usize) -> i32 {
-    i32::from(bands[2][dpos]) * w[1]
-        + i32::from(bands[3][dpos]) * w[2]
-        + i32::from(bands[9][dpos]) * w[3]
-        + i32::from(bands[10][dpos]) * w[4]
-        + i32::from(bands[20][dpos]) * w[5]
-        + i32::from(bands[21][dpos]) * w[6]
-        + i32::from(bands[35][dpos]) * w[7]
-}
-
-#[inline(always)]
-fn dc_1ddct_predictor(
-    geom: &ImageGeometry,
-    idct: &IdctTables,
-    bands: &[Vec<i16>; 64],
-    cmp: usize,
-    dpos: usize,
-    px: usize,
-    py: usize,
-) -> i32 {
-    let w = geom.cmpnfo[cmp].bch;
-    let w8x1_0 = &idct.adpt_idct_8x1_r0[cmp];
-    let w8x1_7 = &idct.adpt_idct_8x1_r7[cmp];
-    let w1x8_0 = &idct.adpt_idct_1x8_r0[cmp];
-    let w1x8_7 = &idct.adpt_idct_1x8_r7[cmp];
-
-    let mut pred = if px > 0 && py > 0 {
-        let pa = idct_8x1_with_dc(bands, w8x1_7, dpos - 1);
-        let pb = idct_1x8_with_dc(bands, w1x8_7, dpos - w);
-        let xa = idct_8x1_ac_only(bands, w8x1_0, dpos);
-        let xb = idct_1x8_ac_only(bands, w1x8_0, dpos);
-        ((pa - xa) + (pb - xb)) * 4
-    } else if px > 0 {
-        let pa = idct_8x1_with_dc(bands, w8x1_7, dpos - 1);
-        let xa = idct_8x1_ac_only(bands, w8x1_0, dpos);
-        (pa - xa) * 8
-    } else if py > 0 {
-        let pb = idct_1x8_with_dc(bands, w1x8_7, dpos - w);
-        let xb = idct_1x8_ac_only(bands, w1x8_0, dpos);
-        (pb - xb) * 8
-    } else {
-        0
-    };
-
+fn scale_dc_pred(mut pred: i32, q0: u32, recip: &RecipTable) -> i32 {
     pred = clamped_i32(-(1024 * DCT_RSC_FACTOR), 1016 * DCT_RSC_FACTOR, pred);
-    pred /= i32::from(geom.quant(cmp, 0));
+    if q0 == 0 {
+        pred /= q0 as i32;
+    } else {
+        let mag = recip.div_u32(pred.unsigned_abs(), q0) as i32;
+        pred = if pred < 0 { -mag } else { mag };
+    }
     dct_rescale(pred)
+}
+
+#[inline(always)]
+fn wrap_dc_delta(mut val: i32, absmaxp: i32, absmaxn: i32, corr_f: i32) -> i16 {
+    if val > absmaxp {
+        val -= corr_f;
+    } else if val < absmaxn {
+        val += corr_f;
+    }
+    val as i16
 }
 
 pub fn adapt_icos(geom: &ImageGeometry, idct: &mut IdctTables) {
@@ -1284,69 +1681,198 @@ pub fn adapt_icos(geom: &ImageGeometry, idct: &mut IdctTables) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn find_oob_err(cmp: usize, bpos: usize, band: &[i16], absmax: i32) -> CodecError {
+    for &val in band {
+        let v = i32::from(val);
+        if v > absmax || v < -absmax {
+            return CodecError::fatal(
+                StageId::CheckValueRange,
+                format!("value out of range error: cmp{cmp}, frq{bpos}, val {v}, max {absmax}"),
+            );
+        }
+    }
+    unreachable!()
+}
+
+#[inline(always)]
+fn check_band_range(cmp: usize, bpos: usize, band: &[i16], absmax: i32) -> Result<(), CodecError> {
+    if absmax <= i32::from(i16::MAX) {
+        let lo = (-absmax) as i16;
+        let hi = absmax as i16;
+        let mut oob = false;
+        for &val in band {
+            oob |= (val < lo) | (val > hi);
+        }
+        if oob {
+            return Err(find_oob_err(cmp, bpos, band, absmax));
+        }
+    }
+    Ok(())
+}
+
 pub fn check_value_range(geom: &ImageGeometry, coeffs: &CoeffStorage) -> Result<(), CodecError> {
-    let stage = StageId::CheckValueRange;
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
-        for (bpos, band_vec) in coeffs.colldata[cmp].iter().enumerate() {
-            let absmax = geom.max_v(cmp, bpos);
-            let band = &band_vec[..bc];
-            for &val in band {
-                let v = i32::from(val);
-                if v > absmax || v < -absmax {
-                    return Err(CodecError::fatal(
-                        stage,
-                        format!("value out of range error: cmp{cmp}, frq{bpos}, val {v}, max {absmax}"),
-                    ));
-                }
-            }
+        for bpos in 0..64 {
+            check_band_range(cmp, bpos, coeffs.band(cmp, bpos, bc), geom.max_v(cmp, bpos))?;
         }
     }
     Ok(())
 }
 
 pub fn predict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffStorage) {
+    let recip = recip_table();
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
+        if bc <= 1 {
+            continue;
+        }
         let w = geom.cmpnfo[cmp].bch;
+        let h = geom.cmpnfo[cmp].bcv;
+        let q0 = u32::from(geom.quant(cmp, 0));
         let absmaxp = geom.max_v(cmp, 0);
         let absmaxn = -absmaxp;
         let corr_f = (2 * absmaxp) + 1;
 
-        for dpos in (1..bc).rev() {
-            let px = dpos % w;
-            let py = dpos / w;
-            let pred = dc_1ddct_predictor(geom, idct, &coeffs.colldata[cmp], cmp, dpos, px, py);
-            let mut val = i32::from(coeffs.colldata[cmp][0][dpos]) - pred;
-            if val > absmaxp {
-                val -= corr_f;
-            } else if val < absmaxn {
-                val += corr_f;
+        let w8x1_0 = &idct.adpt_idct_8x1_r0[cmp];
+        let w8x1_7 = &idct.adpt_idct_8x1_r7[cmp];
+        let w1x8_0 = &idct.adpt_idct_1x8_r0[cmp];
+        let w1x8_7 = &idct.adpt_idct_1x8_r7[cmp];
+
+        let (dc_band, ac_flat) = coeffs.split_band_and_higher(cmp, 0, bc);
+        let ac = |b: usize| -> &[i16] {
+            let start = (b - 1) * bc;
+            &ac_flat[start..start + bc]
+        };
+        let row_ac = [ac(1), ac(5), ac(6), ac(14), ac(15), ac(27), ac(28)];
+        let col_ac = [ac(2), ac(3), ac(9), ac(10), ac(20), ac(21), ac(35)];
+
+        if w > 0 && h > 0 && w * h == bc {
+            for py in (1..h).rev() {
+                let row_off = py * w;
+                for px in (1..w).rev() {
+                    let dpos = row_off + px;
+                    let pa = idct_with_dc(dc_band, &row_ac, w8x1_7, dpos - 1);
+                    let pb = idct_with_dc(dc_band, &col_ac, w1x8_7, dpos - w);
+                    let xa = idct_ac_dot(&row_ac, w8x1_0, dpos);
+                    let xb = idct_ac_dot(&col_ac, w1x8_0, dpos);
+                    let pred = scale_dc_pred(((pa - xa) + (pb - xb)) * 4, q0, recip);
+                    dc_band[dpos] = wrap_dc_delta(i32::from(dc_band[dpos]) - pred, absmaxp, absmaxn, corr_f);
+                }
+                let dpos = row_off;
+                let pb = idct_with_dc(dc_band, &col_ac, w1x8_7, dpos - w);
+                let xb = idct_ac_dot(&col_ac, w1x8_0, dpos);
+                let pred = scale_dc_pred((pb - xb) * 8, q0, recip);
+                dc_band[dpos] = wrap_dc_delta(i32::from(dc_band[dpos]) - pred, absmaxp, absmaxn, corr_f);
             }
-            coeffs.colldata[cmp][0][dpos] = val as i16;
+            for dpos in (1..w).rev() {
+                let pa = idct_with_dc(dc_band, &row_ac, w8x1_7, dpos - 1);
+                let xa = idct_ac_dot(&row_ac, w8x1_0, dpos);
+                let pred = scale_dc_pred((pa - xa) * 8, q0, recip);
+                dc_band[dpos] = wrap_dc_delta(i32::from(dc_band[dpos]) - pred, absmaxp, absmaxn, corr_f);
+            }
+        } else {
+            for dpos in (1..bc).rev() {
+                let px = dpos % w;
+                let py = dpos / w;
+                let raw = if px > 0 && py > 0 {
+                    let pa = idct_with_dc(dc_band, &row_ac, w8x1_7, dpos - 1);
+                    let pb = idct_with_dc(dc_band, &col_ac, w1x8_7, dpos - w);
+                    let xa = idct_ac_dot(&row_ac, w8x1_0, dpos);
+                    let xb = idct_ac_dot(&col_ac, w1x8_0, dpos);
+                    ((pa - xa) + (pb - xb)) * 4
+                } else if px > 0 {
+                    let pa = idct_with_dc(dc_band, &row_ac, w8x1_7, dpos - 1);
+                    let xa = idct_ac_dot(&row_ac, w8x1_0, dpos);
+                    (pa - xa) * 8
+                } else {
+                    let pb = idct_with_dc(dc_band, &col_ac, w1x8_7, dpos - w);
+                    let xb = idct_ac_dot(&col_ac, w1x8_0, dpos);
+                    (pb - xb) * 8
+                };
+                let pred = scale_dc_pred(raw, q0, recip);
+                dc_band[dpos] = wrap_dc_delta(i32::from(dc_band[dpos]) - pred, absmaxp, absmaxn, corr_f);
+            }
         }
     }
 }
 
 pub fn unpredict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffStorage) {
+    let recip = recip_table();
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
+        if bc <= 1 {
+            continue;
+        }
         let w = geom.cmpnfo[cmp].bch;
+        let h = geom.cmpnfo[cmp].bcv;
+        let q0 = u32::from(geom.quant(cmp, 0));
         let absmaxp = geom.max_v(cmp, 0);
         let absmaxn = -absmaxp;
         let corr_f = (2 * absmaxp) + 1;
 
-        for dpos in 1..bc {
-            let px = dpos % w;
-            let py = dpos / w;
-            let pred = dc_1ddct_predictor(geom, idct, &coeffs.colldata[cmp], cmp, dpos, px, py);
-            let mut val = i32::from(coeffs.colldata[cmp][0][dpos]) + pred;
-            if val > absmaxp {
-                val -= corr_f;
-            } else if val < absmaxn {
-                val += corr_f;
+        let w8x1_0 = &idct.adpt_idct_8x1_r0[cmp];
+        let w8x1_7 = &idct.adpt_idct_8x1_r7[cmp];
+        let w1x8_0 = &idct.adpt_idct_1x8_r0[cmp];
+        let w1x8_7 = &idct.adpt_idct_1x8_r7[cmp];
+
+        let (dc_band, ac_flat) = coeffs.split_band_and_higher(cmp, 0, bc);
+        let ac = |b: usize| -> &[i16] {
+            let start = (b - 1) * bc;
+            &ac_flat[start..start + bc]
+        };
+        let row_ac = [ac(1), ac(5), ac(6), ac(14), ac(15), ac(27), ac(28)];
+        let col_ac = [ac(2), ac(3), ac(9), ac(10), ac(20), ac(21), ac(35)];
+
+        if w > 0 && h > 0 && w * h == bc {
+            for dpos in 1..w {
+                let pa = idct_with_dc(dc_band, &row_ac, w8x1_7, dpos - 1);
+                let xa = idct_ac_dot(&row_ac, w8x1_0, dpos);
+                let pred = scale_dc_pred((pa - xa) * 8, q0, recip);
+                dc_band[dpos] = wrap_dc_delta(i32::from(dc_band[dpos]) + pred, absmaxp, absmaxn, corr_f);
             }
-            coeffs.colldata[cmp][0][dpos] = val as i16;
+            for py in 1..h {
+                let row_off = py * w;
+                let dpos = row_off;
+                let pb = idct_with_dc(dc_band, &col_ac, w1x8_7, dpos - w);
+                let xb = idct_ac_dot(&col_ac, w1x8_0, dpos);
+                let pred = scale_dc_pred((pb - xb) * 8, q0, recip);
+                dc_band[dpos] = wrap_dc_delta(i32::from(dc_band[dpos]) + pred, absmaxp, absmaxn, corr_f);
+
+                for px in 1..w {
+                    let dpos = row_off + px;
+                    let pa = idct_with_dc(dc_band, &row_ac, w8x1_7, dpos - 1);
+                    let pb = idct_with_dc(dc_band, &col_ac, w1x8_7, dpos - w);
+                    let xa = idct_ac_dot(&row_ac, w8x1_0, dpos);
+                    let xb = idct_ac_dot(&col_ac, w1x8_0, dpos);
+                    let pred = scale_dc_pred(((pa - xa) + (pb - xb)) * 4, q0, recip);
+                    dc_band[dpos] = wrap_dc_delta(i32::from(dc_band[dpos]) + pred, absmaxp, absmaxn, corr_f);
+                }
+            }
+        } else {
+            for dpos in 1..bc {
+                let px = dpos % w;
+                let py = dpos / w;
+                let raw = if px > 0 && py > 0 {
+                    let pa = idct_with_dc(dc_band, &row_ac, w8x1_7, dpos - 1);
+                    let pb = idct_with_dc(dc_band, &col_ac, w1x8_7, dpos - w);
+                    let xa = idct_ac_dot(&row_ac, w8x1_0, dpos);
+                    let xb = idct_ac_dot(&col_ac, w1x8_0, dpos);
+                    ((pa - xa) + (pb - xb)) * 4
+                } else if px > 0 {
+                    let pa = idct_with_dc(dc_band, &row_ac, w8x1_7, dpos - 1);
+                    let xa = idct_ac_dot(&row_ac, w8x1_0, dpos);
+                    (pa - xa) * 8
+                } else {
+                    let pb = idct_with_dc(dc_band, &col_ac, w1x8_7, dpos - w);
+                    let xb = idct_ac_dot(&col_ac, w1x8_0, dpos);
+                    (pb - xb) * 8
+                };
+                let pred = scale_dc_pred(raw, q0, recip);
+                dc_band[dpos] = wrap_dc_delta(i32::from(dc_band[dpos]) + pred, absmaxp, absmaxn, corr_f);
+            }
         }
     }
 }
@@ -1361,31 +1887,79 @@ pub fn calc_zdst_lists(geom: &ImageGeometry, coeffs: &mut CoeffStorage) {
         for bpos in 1..64 {
             let b_x = UNZIGZAG[bpos] % 8;
             let b_y = UNZIGZAG[bpos] / 8;
-            let band = &coeffs.colldata[cmp][bpos][..bc];
-            if b_x == 0 {
-                let dst = &mut coeffs.zdstylow[cmp][..bc];
-                for (d, &v) in dst.iter_mut().zip(band.iter()) {
-                    if v != 0 {
-                        *d += 1;
-                    }
-                }
+            let start = bpos * bc;
+            let band = &coeffs.colldata[cmp][start..start + bc];
+            let dst = if b_x == 0 {
+                &mut coeffs.zdstylow[cmp][..bc]
             } else if b_y == 0 {
-                let dst = &mut coeffs.zdstxlow[cmp][..bc];
-                for (d, &v) in dst.iter_mut().zip(band.iter()) {
-                    if v != 0 {
-                        *d += 1;
-                    }
-                }
+                &mut coeffs.zdstxlow[cmp][..bc]
             } else {
-                let dst = &mut coeffs.zdstdata[cmp][..bc];
-                for (d, &v) in dst.iter_mut().zip(band.iter()) {
-                    if v != 0 {
-                        *d += 1;
-                    }
-                }
+                &mut coeffs.zdstdata[cmp][..bc]
+            };
+            let mut nonzero_cnt = 0u32;
+            for (d, &v) in dst.iter_mut().zip(band.iter()) {
+                let nz = u8::from(v != 0);
+                *d += nz;
+                nonzero_cnt += u32::from(nz);
             }
+            coeffs.zdist[cmp][bpos] = (bc as u32) - nonzero_cnt;
         }
     }
+    coeffs.zdist_valid = true;
+}
+
+pub fn check_range_and_build_zdst(
+    geom: &ImageGeometry,
+    coeffs: &mut CoeffStorage,
+) -> Result<(), CodecError> {
+    for cmp in 0..geom.cmpc {
+        let bc = geom.cmpnfo[cmp].bc;
+        check_band_range(cmp, 0, coeffs.band(cmp, 0, bc), geom.max_v(cmp, 0))?;
+
+        coeffs.zdstdata[cmp][..bc].fill(0);
+        coeffs.zdstxlow[cmp][..bc].fill(0);
+        coeffs.zdstylow[cmp][..bc].fill(0);
+
+        for bpos in 1..64 {
+            let absmax = geom.max_v(cmp, bpos);
+            let b_x = UNZIGZAG[bpos] % 8;
+            let b_y = UNZIGZAG[bpos] / 8;
+            let dst = if b_x == 0 {
+                &mut coeffs.zdstylow[cmp][..bc]
+            } else if b_y == 0 {
+                &mut coeffs.zdstxlow[cmp][..bc]
+            } else {
+                &mut coeffs.zdstdata[cmp][..bc]
+            };
+            let start = bpos * bc;
+            let band = &coeffs.colldata[cmp][start..start + bc];
+
+            let mut oob = false;
+            let mut nonzero_cnt = 0u32;
+            if absmax <= i32::from(i16::MAX) {
+                let lo = (-absmax) as i16;
+                let hi = absmax as i16;
+                for (d, &v) in dst.iter_mut().zip(band.iter()) {
+                    oob |= (v < lo) | (v > hi);
+                    let nz = u8::from(v != 0);
+                    *d += nz;
+                    nonzero_cnt += u32::from(nz);
+                }
+            } else {
+                for (d, &v) in dst.iter_mut().zip(band.iter()) {
+                    let nz = u8::from(v != 0);
+                    *d += nz;
+                    nonzero_cnt += u32::from(nz);
+                }
+            }
+            if oob {
+                return Err(find_oob_err(cmp, bpos, band, absmax));
+            }
+            coeffs.zdist[cmp][bpos] = (bc as u32) - nonzero_cnt;
+        }
+    }
+    coeffs.zdist_valid = true;
+    Ok(())
 }
 
 pub fn pack_pjg(

@@ -1,5 +1,3 @@
-use crate::math::{bit_n_u8, mbits_u8, rbits_u8};
-
 /// Zero-copy cursor over an in-memory input byte buffer.
 #[derive(Debug, Clone, Copy)]
 pub struct ByteReader<'a> {
@@ -53,8 +51,9 @@ impl<'a> ByteReader<'a> {
 /// Bitwise MSB-first reader over an entropy byte slice.
 pub struct BitReader<'a> {
     data: &'a [u8],
-    cbyte: usize,
-    cbit: u8,
+    byte_pos: usize,
+    bit_buf: u64,
+    bits_left: u32,
     peof: u64,
 }
 
@@ -63,25 +62,27 @@ impl<'a> BitReader<'a> {
     pub const fn new(data: &'a [u8]) -> Self {
         Self {
             data,
-            cbyte: 0,
-            cbit: 8,
+            byte_pos: 0,
+            bit_buf: 0,
+            bits_left: 0,
             peof: 0,
         }
     }
 
     #[inline(always)]
     pub const fn eof(&self) -> bool {
-        self.cbyte >= self.data.len()
+        self.bits_left == 0 && self.byte_pos >= self.data.len()
     }
 
     #[inline(always)]
     pub const fn getpos(&self) -> usize {
-        self.cbyte
+        self.byte_pos - ((self.bits_left as usize + 7) >> 3)
     }
 
     #[inline(always)]
     pub const fn getbitp(&self) -> u8 {
-        self.cbit
+        let r = (self.bits_left & 7) as u8;
+        if r == 0 { 8 } else { r }
     }
 
     #[inline(always)]
@@ -98,17 +99,56 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self) {
+        if let Some(chunk) = self.data.get(self.byte_pos..).and_then(|s| s.first_chunk::<8>()) {
+            let word = u64::from_be_bytes(*chunk);
+            if self.bits_left == 0 {
+                self.bit_buf = word;
+                self.bits_left = 64;
+                self.byte_pos += 8;
+            } else if self.bits_left <= 56 {
+                let add_bytes = ((64 - self.bits_left) >> 3) as usize;
+                let add_bits = (add_bytes as u32) << 3;
+                self.bit_buf |= (word & (!0u64 << (64 - add_bits))) >> self.bits_left;
+                self.bits_left += add_bits;
+                self.byte_pos += add_bytes;
+            }
+            return;
+        }
+
+        while self.bits_left <= 56 && self.byte_pos < self.data.len() {
+            self.bit_buf |= u64::from(self.data[self.byte_pos]) << (56 - self.bits_left);
+            self.byte_pos += 1;
+            self.bits_left += 8;
+        }
+    }
+
     #[inline(always)]
     pub const fn has_fast_16(&self) -> bool {
-        self.data.len() - self.cbyte > 2
+        self.data.len() - self.getpos() > 2
     }
 
     /// Returns the next 9 bits (MSB-first) if at least 3 unread bytes remain.
     #[inline(always)]
     pub fn try_peek_9_fast(&self) -> Option<u32> {
-        let &[b0, b1, _] = self.data.get(self.cbyte..)?.first_chunk::<3>()?;
+        let cbyte = self.getpos();
+        let cbit = self.getbitp();
+        let &[b0, b1, _] = self.data.get(cbyte..)?.first_chunk::<3>()?;
         let two = (u32::from(b0) << 8) | u32::from(b1);
-        Some((two >> (self.cbit - 1)) & 0x1FF)
+        Some((two >> (cbit - 1)) & 0x1FF)
+    }
+
+    #[inline(always)]
+    pub fn try_peek_9_fast_refill(&mut self) -> Option<u32> {
+        if self.bits_left < 17 {
+            self.refill();
+            if self.bits_left < 17 {
+                return None;
+            }
+        }
+        Some((self.bit_buf >> 55) as u32)
     }
 
     #[inline(always)]
@@ -121,9 +161,18 @@ impl<'a> BitReader<'a> {
     pub fn consume_fast(&mut self, nbits: u32) {
         debug_assert!(self.has_fast_16());
         debug_assert!(nbits <= 16);
-        let bit_off = usize::from(8 - self.cbit) + (nbits as usize);
-        self.cbyte += bit_off >> 3;
-        self.cbit = 8 - ((bit_off & 7) as u8);
+        if self.bits_left < nbits {
+            self.refill();
+        }
+        self.bit_buf <<= nbits;
+        self.bits_left -= nbits;
+    }
+
+    #[inline(always)]
+    pub fn consume_bits(&mut self, nbits: u32) {
+        debug_assert!(self.bits_left >= nbits);
+        self.bit_buf <<= nbits;
+        self.bits_left -= nbits;
     }
 
     #[inline(always)]
@@ -132,80 +181,77 @@ impl<'a> BitReader<'a> {
             return 0;
         }
         let n = nbits as u32;
-        if n <= 16 {
-            if let Some(&[b0, b1, b2]) = self.data.get(self.cbyte..).and_then(|s| s.first_chunk::<3>()) {
-                let three = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-                let shift = u32::from(self.cbit) + 16 - n;
-                let mask = (1u32 << n) - 1;
-                let retval = (three >> shift) & mask;
-                let bit_off = usize::from(8 - self.cbit) + (n as usize);
-                self.cbyte += bit_off >> 3;
-                self.cbit = 8 - ((bit_off & 7) as u8);
-                return retval;
+        if n <= 32 {
+            if self.bits_left < n {
+                self.refill();
+            }
+            if self.bits_left >= n {
+                let val = (self.bit_buf >> (64 - n)) as u32;
+                self.bit_buf <<= n;
+                self.bits_left -= n;
+                return val;
             }
         }
         self.read_slow(n)
     }
 
     #[cold]
+    #[inline(never)]
     fn read_slow(&mut self, mut nbits: u32) -> u32 {
-        let mut retval = 0u32;
-
-        if self.eof() {
-            self.peof = self.peof.saturating_add(u64::from(nbits));
-            return 0;
+        while nbits > 32 {
+            let step = (nbits - 32).min(32);
+            let _ = self.read(step as i32);
+            nbits -= step;
         }
 
-        while nbits >= u32::from(self.cbit) {
-            nbits -= u32::from(self.cbit);
-            if nbits < 32 {
-                retval |= rbits_u8(self.data[self.cbyte], i32::from(self.cbit)) << nbits;
-            }
-            self.update_curr_byte();
-            if self.eof() {
-                self.peof = u64::from(nbits);
-                return retval;
-            }
+        if self.bits_left < nbits {
+            self.refill();
+        }
+        if self.bits_left >= nbits {
+            let val = (self.bit_buf >> (64 - nbits)) as u32;
+            self.bit_buf <<= nbits;
+            self.bits_left -= nbits;
+            return val;
         }
 
-        if nbits > 0 {
-            retval |= mbits_u8(
-                self.data[self.cbyte],
-                i32::from(self.cbit),
-                i32::from(self.cbit) - (nbits as i32),
-            );
-            self.cbit -= nbits as u8;
+        let r = self.bits_left;
+        let missing = nbits - r;
+        let real_val = if r > 0 {
+            (self.bit_buf >> (64 - r)) as u32
+        } else {
+            0
+        };
+        self.bit_buf = 0;
+        self.bits_left = 0;
+        self.peof = self.peof.saturating_add(u64::from(missing));
+        if missing < 32 {
+            real_val << missing
+        } else {
+            0
         }
-
-        retval
     }
 
     #[inline(always)]
     pub fn read_bit(&mut self) -> u8 {
-        let Some(&b) = self.data.get(self.cbyte) else {
-            self.peof = self.peof.saturating_add(1);
-            return 0;
-        };
-        self.cbit -= 1;
-        let bit = bit_n_u8(b, u32::from(self.cbit));
-        if self.cbit == 0 {
-            self.update_curr_byte();
+        if self.bits_left == 0 {
+            self.refill();
+            if self.bits_left == 0 {
+                self.peof = self.peof.saturating_add(1);
+                return 0;
+            }
         }
+        let bit = (self.bit_buf >> 63) as u8;
+        self.bit_buf <<= 1;
+        self.bits_left -= 1;
         bit
     }
 
-    #[inline(always)]
-    fn update_curr_byte(&mut self) {
-        self.cbyte += 1;
-        self.cbit = 8;
-    }
-
     pub fn unpad(&mut self, mut fillbit: i32) -> i32 {
-        if self.cbit == 8 || self.eof() {
+        if self.getbitp() == 8 || self.eof() {
             return fillbit;
         }
         fillbit = i32::from(self.read_bit());
-        while self.cbit != 8 {
+        while self.getbitp() != 8 {
             if i32::from(self.read_bit()) != fillbit {
                 fillbit = 2;
             }
@@ -213,25 +259,37 @@ impl<'a> BitReader<'a> {
         fillbit
     }
 
+    #[inline]
+    fn sync_cursor(&mut self, cbyte: usize, cbit: u8, peof: u64) {
+        self.peof = peof;
+        if cbyte < self.data.len() && cbit < 8 {
+            let rem = u32::from(cbit);
+            let mask = (1u32 << rem) - 1;
+            let tail = u64::from(u32::from(self.data[cbyte]) & mask);
+            self.bit_buf = tail << (64 - rem);
+            self.bits_left = rem;
+            self.byte_pos = cbyte + 1;
+        } else {
+            self.byte_pos = cbyte.min(self.data.len());
+            self.bit_buf = 0;
+            self.bits_left = 0;
+        }
+    }
+
     pub fn setpos(&mut self, pbyte: isize, pbit: i32) {
         let pbit = pbit.clamp(1, 8) as u8;
         if pbyte < 0 {
-            self.cbyte = 0;
-            self.cbit = 8;
-            self.peof = 0;
+            self.sync_cursor(0, 8, 0);
         } else {
             let pbyte = pbyte as usize;
             if pbyte < self.data.len() {
-                self.cbyte = pbyte;
-                self.cbit = pbit;
-                self.peof = 0;
+                self.sync_cursor(pbyte, pbit, 0);
             } else {
-                self.cbyte = self.data.len();
-                self.cbit = 8;
                 let byte_diff = (pbyte - self.data.len()) as u64;
-                self.peof = byte_diff
+                let peof = byte_diff
                     .saturating_mul(8)
                     .saturating_add(u64::from(8 - pbit));
+                self.sync_cursor(self.data.len(), 8, peof);
             }
         }
     }
@@ -244,19 +302,17 @@ impl<'a> BitReader<'a> {
         let curr_pos = if self.eof() {
             total_bits.saturating_add(self.peof)
         } else {
-            (self.cbyte as u64)
+            (self.getpos() as u64)
                 .saturating_mul(8)
-                .saturating_add(u64::from(8 - self.cbit))
+                .saturating_add(u64::from(8 - self.getbitp()))
         };
         let new_pos = curr_pos.saturating_sub(nbits as u64);
         if new_pos >= total_bits {
-            self.cbyte = self.data.len();
-            self.cbit = 8;
-            self.peof = new_pos - total_bits;
+            self.sync_cursor(self.data.len(), 8, new_pos - total_bits);
         } else {
-            self.cbyte = (new_pos / 8) as usize;
-            self.cbit = 8 - ((new_pos % 8) as u8);
-            self.peof = 0;
+            let cbyte = (new_pos / 8) as usize;
+            let cbit = 8 - ((new_pos % 8) as u8);
+            self.sync_cursor(cbyte, cbit, 0);
         }
     }
 }
@@ -265,8 +321,8 @@ impl<'a> BitReader<'a> {
 pub struct BitWriter {
     bytes: Vec<u8>,
     padbit: u8,
-    curr_byte: u8,
-    curr_bit: u8,
+    bit_buf: u64,
+    bits_used: u8,
     max_bytes: usize,
     overflowed: bool,
 }
@@ -277,8 +333,8 @@ impl BitWriter {
         Self {
             bytes: Vec::new(),
             padbit: padbit & 1,
-            curr_byte: 0,
-            curr_bit: 8,
+            bit_buf: 0,
+            bits_used: 0,
             max_bytes,
             overflowed: false,
         }
@@ -297,23 +353,25 @@ impl BitWriter {
 
     #[inline(always)]
     pub fn num_bytes_written(&self) -> usize {
-        self.bytes.len()
+        self.bytes.len() + usize::from(self.bits_used / 8)
     }
 
-    #[inline(always)]
-    fn push_byte(&mut self, b: u8) -> bool {
-        if self.bytes.len() >= self.max_bytes {
+    #[cold]
+    #[inline(never)]
+    fn push_u64(&mut self, word: u64) -> bool {
+        if self.bytes.len().saturating_add(8) > self.max_bytes {
             self.overflowed = true;
             return false;
         }
-        if self.bytes.len() == self.bytes.capacity() {
-            let extra = (self.bytes.capacity().max(256)).min(self.max_bytes - self.bytes.len()).max(1);
+        if self.bytes.capacity() - self.bytes.len() < 8 {
+            let avail = self.max_bytes - self.bytes.len();
+            let extra = self.bytes.capacity().max(256).min(avail).max(8);
             if self.bytes.try_reserve(extra).is_err() {
                 self.overflowed = true;
                 return false;
             }
         }
-        self.bytes.push(b);
+        self.bytes.extend_from_slice(&word.to_be_bytes());
         true
     }
 
@@ -324,59 +382,87 @@ impl BitWriter {
             return true;
         }
         debug_assert!(num_bits <= 16);
-        let mut n = num_bits as u32;
+        let n = num_bits as u32;
         let v = if n >= 16 {
-            u32::from(val)
+            u64::from(val)
         } else {
-            u32::from(val) & ((1u32 << n) - 1)
+            u64::from(val) & ((1u64 << n) - 1)
         };
 
-        let cb = u32::from(self.curr_bit);
-        if n < cb {
-            self.curr_byte |= (v << (cb - n)) as u8;
-            self.curr_bit -= n as u8;
+        let used = u32::from(self.bits_used);
+        if used + n < 64 {
+            self.bit_buf = (self.bit_buf << n) | v;
+            self.bits_used = (used + n) as u8;
             return true;
         }
 
-        if !self.push_byte(self.curr_byte | ((v >> (n - cb)) as u8)) {
+        let hi = 64 - used;
+        let rem = used + n - 64;
+        let word = (self.bit_buf << hi) | (v >> rem);
+        if !self.push_u64(word) {
             return false;
         }
-        n -= cb;
-        while n >= 8 {
-            if !self.push_byte((v >> (n - 8)) as u8) {
-                return false;
-            }
-            n -= 8;
-        }
-        self.curr_byte = if n > 0 { (v << (8 - n)) as u8 } else { 0 };
-        self.curr_bit = 8 - (n as u8);
+        self.bit_buf = if rem == 0 {
+            0
+        } else {
+            v & ((1u64 << rem) - 1)
+        };
+        self.bits_used = rem as u8;
         true
     }
 
     #[inline(always)]
     pub fn write_bit(&mut self, bit: u8) -> bool {
-        self.curr_bit -= 1;
-        self.curr_byte |= (bit & 1) << self.curr_bit;
-        if self.curr_bit == 0 {
-            let b = self.curr_byte;
-            self.curr_byte = 0;
-            self.curr_bit = 8;
-            return self.push_byte(b);
+        let b = u64::from(bit & 1);
+        let used = u32::from(self.bits_used);
+        if used < 63 {
+            self.bit_buf = (self.bit_buf << 1) | b;
+            self.bits_used = (used + 1) as u8;
+            return true;
         }
+        let word = (self.bit_buf << 1) | b;
+        if !self.push_u64(word) {
+            return false;
+        }
+        self.bit_buf = 0;
+        self.bits_used = 0;
         true
     }
 
     #[inline]
     pub fn pad(&mut self) -> bool {
-        if self.curr_bit < 8 {
-            if self.padbit != 0 {
-                self.curr_byte |= (1u8 << self.curr_bit) - 1;
-            }
-            let b = self.curr_byte;
-            self.curr_byte = 0;
-            self.curr_bit = 8;
-            return self.push_byte(b);
+        if self.bits_used == 0 {
+            return true;
         }
+        let rem = self.bits_used % 8;
+        let total_bits = self.bits_used + if rem > 0 { 8 - rem } else { 0 };
+        let nbytes = usize::from(total_bits >> 3);
+        let padded_word = if rem > 0 {
+            let pad_n = u32::from(8 - rem);
+            let pad_bits = if self.padbit != 0 {
+                (1u64 << pad_n) - 1
+            } else {
+                0
+            };
+            let shifted = (self.bit_buf << pad_n) | pad_bits;
+            shifted << (64 - u32::from(total_bits))
+        } else {
+            self.bit_buf << (64 - u32::from(total_bits))
+        };
+
+        if self.bytes.len().saturating_add(nbytes) > self.max_bytes {
+            self.overflowed = true;
+            return false;
+        }
+        if self.bytes.capacity() - self.bytes.len() < nbytes && self.bytes.try_reserve(nbytes).is_err()
+        {
+            self.overflowed = true;
+            return false;
+        }
+        self.bytes
+            .extend_from_slice(&padded_word.to_be_bytes()[..nbytes]);
+        self.bit_buf = 0;
+        self.bits_used = 0;
         true
     }
 
@@ -517,5 +603,84 @@ mod tests {
         let mut br_mixed = BitReader::new(&mixed_pad);
         assert_eq!(br_mixed.read(3), 0x05);
         assert_eq!(br_mixed.unpad(0), 2);
+    }
+
+    #[test]
+    fn bitwriter_64bit_pad_edges_and_bitreader_reservoir() {
+        // Test bits_used in 57..=63 with padbit=0 and padbit=1
+        for bits_used in 57..=63usize {
+            for padbit in [0u8, 1u8] {
+                let mut bw = BitWriter::new(padbit, usize::MAX);
+                for b in 0..bits_used {
+                    assert!(bw.write_bit(((b * 3 + 1) & 1) as u8));
+                }
+                let expected_full = bits_used / 8;
+                assert_eq!(bw.num_bytes_written(), expected_full);
+                let out = bw.into_bytes().unwrap();
+                assert_eq!(out.len(), 8);
+                let mut br = BitReader::new(&out);
+                for b in 0..bits_used {
+                    assert_eq!(br.read_bit(), ((b * 3 + 1) & 1) as u8);
+                }
+                for _ in bits_used..64 {
+                    assert_eq!(br.read_bit(), padbit);
+                }
+                assert!(br.eof());
+            }
+        }
+
+        // Test max_bytes limit enforcement on write_bit, write_u16, and pad
+        let mut bw_lim = BitWriter::new(1, 9);
+        for _ in 0..4 {
+            assert!(bw_lim.write_u16(0xABCD, 16));
+        }
+        assert!(bw_lim.write_bit(1));
+        assert!(bw_lim.pad());
+        assert_eq!(bw_lim.num_bytes_written(), 9);
+        assert!(bw_lim.write_bit(1));
+        assert!(!bw_lim.pad());
+        assert!(bw_lim.overflowed());
+
+        let mut bw_pad_lim = BitWriter::new(0, 7);
+        for _ in 0..3 {
+            assert!(bw_pad_lim.write_u16(0x1234, 16));
+        }
+        assert!(bw_pad_lim.write_u16(0x5A, 8)); // 56 bits = 7 bytes
+        assert!(bw_pad_lim.write_bit(1)); // needs 8 bytes > max_bytes=7
+        assert!(!bw_pad_lim.pad());
+        assert!(bw_pad_lim.overflowed());
+
+        // Test BitReader cross-64-bit boundary reads, try_peek_9_fast_refill, rewind, and read(40)
+        let data: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        let mut br = BitReader::new(&data);
+        let mut expected_bits = Vec::new();
+        for &b in &data {
+            for k in (0..8).rev() {
+                expected_bits.push((b >> k) & 1);
+            }
+        }
+        let mut offset = 0usize;
+        for step in [1usize, 5, 13, 16, 7, 1, 9, 15, 24, 3, 11, 8, 19] {
+            if let Some(p) = br.try_peek_9_fast_refill() {
+                assert_eq!(p, br.try_peek_9_fast().unwrap());
+            }
+            let got = br.read(step as i32);
+            let mut want = 0u32;
+            for &bit in &expected_bits[offset..offset + step] {
+                want = (want << 1) | u32::from(bit);
+            }
+            assert_eq!(got, want, "offset={offset} step={step}");
+            offset += step;
+        }
+        br.rewind_bits(17);
+        offset -= 17;
+        assert_eq!(br.getpos(), offset / 8);
+        assert_eq!(br.getbitp(), (8 - (offset % 8)) as u8);
+        let got17 = br.read(17);
+        let mut want17 = 0u32;
+        for &bit in &expected_bits[offset..offset + 17] {
+            want17 = (want17 << 1) | u32::from(bit);
+        }
+        assert_eq!(got17, want17);
     }
 }
