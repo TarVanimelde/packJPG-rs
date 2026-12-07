@@ -18,10 +18,9 @@
     "packjpg.js",
     "packjpg.wasm",
     "README.md",
-    "LICENSE",
-    "COPYING"
+    "LICENSE"
   ],
-  "license": "LGPL-3.0-or-later",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/TarVanimelde/packJPG-rs.git"

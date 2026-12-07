@@ -110,7 +110,7 @@ Prerequisites: `rustup target add wasm32-unknown-unknown`, `wasm-bindgen-cli` (`
 bash scripts/build-wasm.sh
 ```
 
-Produces a self-contained npm package directory in `target/wasm-pkg/` (`packjpg.js`, `packjpg.wasm` with `+simd128` + `wasm-opt -Os`, `packjpg-sdk.mjs`, `packjpg-sdk.d.ts`, `package.json`, `README.md`, `LICENSE`, and `COPYING`), consumed by [tarvanimelde.github.io/packjpg-wasm-demo](https://tarvanimelde.github.io/packjpg-wasm-demo/).
+Produces a self-contained npm package directory in `target/wasm-pkg/` (`packjpg.js`, `packjpg.wasm` with `+simd128` + `wasm-opt -Os`, `packjpg-sdk.mjs`, `packjpg-sdk.d.ts`, `package.json`, `README.md`, and `LICENSE`), consumed by [tarvanimelde.github.io/packjpg-wasm-demo](https://tarvanimelde.github.io/packjpg-wasm-demo/).
 
 ```bash
 # Differential WASM equivalency, npm tarball check & benchmarks
@@ -164,4 +164,4 @@ Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **R
 
 ## License
 
-`LGPL-3.0-or-later` — `packJPG` compression algorithm by Matthias Stirner / HTW Aalen University. See [`LICENSE`](./LICENSE) (LGPL-3.0) and [`COPYING`](./COPYING) (GPL-3.0).
+`MIT` — `packJPG` compression algorithm by Matthias Stirner / HTW Aalen University. See [`LICENSE`](./LICENSE).

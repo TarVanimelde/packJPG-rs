@@ -56,7 +56,7 @@ jobs:
           rm -rf dist stage
           mkdir -p dist stage
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "stage/${{ matrix.bin_name }}"
-          cp LICENSE COPYING README.md stage/
+          cp LICENSE README.md stage/
           if [[ "${{ matrix.archive_kind }}" == "tar" ]]; then
             tar -C stage -czf "dist/${{ matrix.asset }}" .
           else
