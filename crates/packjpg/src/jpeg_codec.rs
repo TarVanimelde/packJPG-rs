@@ -6,8 +6,8 @@ use crate::context::{
 };
 use crate::error::{CodecError, ErrorTolerance, StageId, WarningState};
 use crate::math::{
-    b_short, bit_n_i16, bit_n_i32, devli, e_devli, e_envli, envli, jpg_vli_bitlen, lbits_u8,
-    rbits_u8,
+    b_short, bit_n_i16, bit_n_i32, devli, devli_nz, e_devli, e_envli, envli, jpg_vli_bitlen,
+    lbits_u8, rbits_u8,
 };
 use crate::tables::{CONF_NTRS, CONF_SEGM, CONF_SETS};
 
@@ -230,19 +230,32 @@ impl BlockTile {
         &mut self.data[dpos & 31]
     }
 
-    #[cold]
     #[inline(never)]
     fn refill(&mut self, flat: &[i16], bc: usize, dpos: usize, from: usize, to: usize, sal: u8) {
         let base = dpos & !31;
         let len = 32.min(bc - base);
         self.base = base;
         self.len = len;
+        if to >= 64 || from > to {
+            return;
+        }
         if sal == 0 {
-            for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
-                let bpos = from + rel;
-                let src = &band[base..base + len];
-                for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
-                    dst[bpos] = v;
+            if len == 32 {
+                for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
+                    let bpos = from + rel;
+                    if let Some(chunk) = band.get(base..).and_then(|s| s.first_chunk::<32>()) {
+                        for (dst, &v) in self.data.iter_mut().zip(chunk.iter()) {
+                            dst[bpos] = v;
+                        }
+                    }
+                }
+            } else {
+                for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
+                    let bpos = from + rel;
+                    let src = &band[base..base + len];
+                    for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
+                        dst[bpos] = v;
+                    }
                 }
             }
         } else if sal >= 16 {
@@ -252,12 +265,24 @@ impl BlockTile {
         } else {
             let p = u32::from(sal);
             let mask = (1i32 << p) - 1;
-            for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
-                let bpos = from + rel;
-                let src = &band[base..base + len];
-                for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
-                    let v32 = i32::from(v);
-                    dst[bpos] = ((v32 + ((v32 >> 31) & mask)) >> p) as i16;
+            if len == 32 {
+                for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
+                    let bpos = from + rel;
+                    if let Some(chunk) = band.get(base..).and_then(|s| s.first_chunk::<32>()) {
+                        for (dst, &v) in self.data.iter_mut().zip(chunk.iter()) {
+                            let v32 = i32::from(v);
+                            dst[bpos] = ((v32 + ((v32 >> 31) & mask)) >> p) as i16;
+                        }
+                    }
+                }
+            } else {
+                for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
+                    let bpos = from + rel;
+                    let src = &band[base..base + len];
+                    for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
+                        let v32 = i32::from(v);
+                        dst[bpos] = ((v32 + ((v32 >> 31) & mask)) >> p) as i16;
+                    }
                 }
             }
         }
@@ -378,7 +403,7 @@ fn jpg_encode_eobrun(
         let n = e_envli(s as u32, chunk) as u16;
         let clen = u32::from(actbl.clen[hc]);
         let combined = (u32::from(actbl.cval[hc]) << (s as u32)) | u32::from(n);
-        if !huffw.write_u32(combined, clen + (s as u32)) {
+        if !huffw.write_u32_clean(combined, clen + (s as u32)) {
             return false;
         }
         *eobrun -= chunk;
@@ -429,13 +454,13 @@ impl CrBitBuf {
     #[inline]
     fn flush_to(&mut self, huffw: &mut BitWriter) -> bool {
         for &w in &self.words {
-            if !huffw.write_u32(w, 32) {
+            if !huffw.write_u32_clean(w, 32) {
                 return false;
             }
         }
         self.words.clear();
         if self.bits != 0 {
-            if !huffw.write_u32(self.cur, self.bits) {
+            if !huffw.write_u32_clean(self.cur, self.bits) {
                 return false;
             }
             self.cur = 0;
@@ -455,16 +480,73 @@ fn jpg_decode_block_seq(
     *block = [0i16; 64];
     let mut eob = 64i32;
 
-    let hc = jpg_next_huffcode(huffr, dctree);
-    if !(0..=12).contains(&hc) {
-        return -1;
-    }
-    let s = hc as u32;
-    let n = huffr.read(s as i32);
-    block[0] = devli(s, n);
+    block[0] = if huffr.ensure_bits_25() {
+        let peek = huffr.peek_9_unchecked();
+        let len = dctree.lut_len[peek];
+        if len > 0 {
+            let s = u32::from(dctree.lut_sym[peek]);
+            huffr.consume_bits(u32::from(len));
+            if s > 12 {
+                return -1;
+            }
+            if s == 0 {
+                0
+            } else {
+                devli_nz(s, huffr.read_unchecked_nz(s))
+            }
+        } else {
+            let hc = jpg_next_huffcode(huffr, dctree);
+            if !(0..=12).contains(&hc) {
+                return -1;
+            }
+            let s = hc as u32;
+            let n = huffr.read(s as i32);
+            devli(s, n)
+        }
+    } else {
+        let hc = jpg_next_huffcode(huffr, dctree);
+        if !(0..=12).contains(&hc) {
+            return -1;
+        }
+        let s = hc as u32;
+        let n = huffr.read(s as i32);
+        devli(s, n)
+    };
 
     let mut bpos = 1usize;
     while bpos < 64 {
+        if huffr.ensure_bits_25() {
+            let peek = huffr.peek_9_unchecked();
+            let len = actree.lut_len[peek];
+            if len > 0 {
+                let hc_u8 = actree.lut_sym[peek];
+                huffr.consume_bits(u32::from(len));
+                if hc_u8 == 0 {
+                    eob = bpos as i32;
+                    break;
+                }
+                let z = (hc_u8 >> 4) as usize;
+                let s = u32::from(hc_u8 & 0x0F);
+                if s.wrapping_sub(1) < 11 {
+                    let n = huffr.read_unchecked_nz(s);
+                    bpos += z;
+                    if bpos >= 64 {
+                        return -1;
+                    }
+                    block[bpos] = devli_nz(s, n);
+                    bpos += 1;
+                    continue;
+                } else if hc_u8 == 0xF0 {
+                    if z + bpos >= 64 {
+                        return -1;
+                    }
+                    bpos += 16;
+                    continue;
+                } else {
+                    return -1;
+                }
+            }
+        }
         let hc = jpg_next_huffcode(huffr, actree);
         if hc > 0 {
             let hc_u8 = hc as u8;
@@ -509,7 +591,7 @@ fn jpg_encode_block_seq(
     }
     let n = envli(s, dc_diff) as u16;
     let combined_dc = (u32::from(dctbl.cval[s as usize]) << s) | u32::from(n);
-    if !huffw.write_u32(combined_dc, dclen + s) {
+    if !huffw.write_u32_clean(combined_dc, dclen + s) {
         return -1;
     }
 
@@ -517,9 +599,8 @@ fn jpg_encode_block_seq(
     for &val in &block[1..64] {
         if val != 0 {
             while z >= 16 {
-                if actbl.clen[0xF0] == 0
-                    || !huffw.write_u16(actbl.cval[0xF0], usize::from(actbl.clen[0xF0]))
-                {
+                let zrllen = u32::from(actbl.clen[0xF0]);
+                if zrllen == 0 || !huffw.write_u32_clean(u32::from(actbl.cval[0xF0]), zrllen) {
                     return -1;
                 }
                 z -= 16;
@@ -535,7 +616,7 @@ fn jpg_encode_block_seq(
                 return -1;
             }
             let combined_ac = (u32::from(actbl.cval[hc]) << s) | u32::from(n);
-            if !huffw.write_u32(combined_ac, aclen + s) {
+            if !huffw.write_u32_clean(combined_ac, aclen + s) {
                 return -1;
             }
             z = 0;
@@ -543,11 +624,11 @@ fn jpg_encode_block_seq(
             z += 1;
         }
     }
-    if z > 0
-        && (actbl.clen[0x00] == 0
-            || !huffw.write_u16(actbl.cval[0x00], usize::from(actbl.clen[0x00])))
-    {
-        return -1;
+    if z > 0 {
+        let eoblen = u32::from(actbl.clen[0x00]);
+        if eoblen == 0 || !huffw.write_u32_clean(u32::from(actbl.cval[0x00]), eoblen) {
+            return -1;
+        }
     }
 
     (64 - z) as i32
@@ -576,7 +657,7 @@ fn jpg_encode_dc_prg_fs(huffw: &mut BitWriter, dctbl: &HuffCodes, dc_diff: i32) 
     }
     let n = envli(s, dc_diff) as u16;
     let combined = (u32::from(dctbl.cval[s as usize]) << s) | u32::from(n);
-    huffw.write_u32(combined, dclen + s)
+    huffw.write_u32_clean(combined, dclen + s)
 }
 
 #[inline]
@@ -591,6 +672,37 @@ fn jpg_decode_ac_prg_fs(
     let mut eob = (to + 1) as i32;
     let mut bpos = from;
     while bpos <= to {
+        if huffr.ensure_bits_25() {
+            let peek = huffr.peek_9_unchecked();
+            let len = actree.lut_len[peek];
+            if len > 0 {
+                let hc_u8 = actree.lut_sym[peek];
+                huffr.consume_bits(u32::from(len));
+                let l = (hc_u8 >> 4) as usize;
+                let r = u32::from(hc_u8 & 0x0F);
+                if l == 15 || r > 0 {
+                    if r > 11 || l + bpos > to {
+                        return -1;
+                    }
+                    let val = if r == 0 {
+                        0i16
+                    } else {
+                        devli_nz(r, huffr.read_unchecked_nz(r))
+                    };
+                    block[bpos..bpos + l].fill(0);
+                    bpos += l;
+                    block[bpos] = val;
+                    bpos += 1;
+                    continue;
+                } else {
+                    eob = bpos as i32;
+                    let s = l as u32;
+                    let n = if s == 0 { 0 } else { huffr.read_unchecked_nz(s) };
+                    *eobrun = e_devli(s, n);
+                    break;
+                }
+            }
+        }
         let hc = jpg_next_huffcode(huffr, actree);
         if hc < 0 {
             return -1;
@@ -640,9 +752,8 @@ fn jpg_encode_ac_prg_fs(
                 return -1;
             }
             while z >= 16 {
-                if actbl.clen[0xF0] == 0
-                    || !huffw.write_u16(actbl.cval[0xF0], usize::from(actbl.clen[0xF0]))
-                {
+                let zrllen = u32::from(actbl.clen[0xF0]);
+                if zrllen == 0 || !huffw.write_u32_clean(u32::from(actbl.cval[0xF0]), zrllen) {
                     return -1;
                 }
                 z -= 16;
@@ -658,7 +769,7 @@ fn jpg_encode_ac_prg_fs(
                 return -1;
             }
             let combined = (u32::from(actbl.cval[hc]) << s) | u32::from(n);
-            if !huffw.write_u32(combined, aclen + s) {
+            if !huffw.write_u32_clean(combined, aclen + s) {
                 return -1;
             }
             z = 0;
@@ -785,8 +896,9 @@ fn jpg_encode_ac_prg_sa(
         if val == 0 {
             z += 1;
             if z == 16 {
-                if actbl.clen[0xF0] == 0
-                    || !huffw.write_u16(actbl.cval[0xF0], usize::from(actbl.clen[0xF0]))
+                let zrllen = u32::from(actbl.clen[0xF0]);
+                if zrllen == 0
+                    || !huffw.write_u32_clean(u32::from(actbl.cval[0xF0]), zrllen)
                     || (!storw.is_empty() && !storw.flush_to(huffw))
                 {
                     return -1;
@@ -797,7 +909,8 @@ fn jpg_encode_ac_prg_sa(
             let hc = (z << 4) | 1;
             let clen = u32::from(actbl.clen[hc]);
             if clen == 0
-                || !huffw.write_u32((u32::from(actbl.cval[hc]) << 1) | u32::from(val > 0), clen + 1)
+                || !huffw
+                    .write_u32_clean((u32::from(actbl.cval[hc]) << 1) | u32::from(val > 0), clen + 1)
                 || (!storw.is_empty() && !storw.flush_to(huffw))
             {
                 return -1;

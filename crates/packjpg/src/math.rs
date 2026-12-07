@@ -107,6 +107,16 @@ pub const fn devli(s: u32, n: u32) -> i16 {
 }
 
 #[inline(always)]
+pub const fn devli_nz(s: u32, n: u32) -> i16 {
+    debug_assert!(s >= 1 && s <= 15);
+    if n >= (1u32 << (s - 1)) {
+        n as i16
+    } else {
+        ((n as i32) + 1 - (1i32 << s)) as i16
+    }
+}
+
+#[inline(always)]
 pub const fn e_envli(s: u32, v: i32) -> i32 {
     v - (1i32 << s)
 }
@@ -151,6 +161,12 @@ pub const fn bitlen_1024p(v: i32) -> i32 {
     } else {
         v as u32
     };
+    (32 - c.leading_zeros()) as i32
+}
+
+#[inline(always)]
+pub const fn bitlen_1024_u32(v: u32) -> i32 {
+    let c = if v > 1024 { 1024 } else { v };
     (32 - c.leading_zeros()) as i32
 }
 

@@ -11,8 +11,8 @@ use crate::context::{
 use crate::error::{CodecError, StageId, WarningState};
 use crate::jpeg_codec::{jpg_parse_dht_counts, jpg_rebuild_header, jpg_setup_imginfo};
 use crate::math::{
-    abs_val_i16, abs_val_i32, bit_n_i32, bitlen_1024p, bitlen_2048n, clamped_i32, dct_rescale,
-    lbits_u8,
+    abs_val_i16, bit_length_u32, bit_n_i32, bitlen_1024_u32, bitlen_1024p, clamped_i32,
+    dct_rescale, lbits_u8,
 };
 use crate::tables::{
     ABS_CTX_WEIGHTS, ABS_CTX_WEIGHT_SUM, DCT_RSC_FACTOR, ICOS_BASE_COL0, ICOS_IDCT_1X8_ROW0,
@@ -41,7 +41,7 @@ fn get_context_nnb(pos: usize, w: usize) -> (Option<usize>, Option<usize>) {
 }
 
 #[inline(always)]
-fn pjg_aavrg_interior(prev2: &[u16], prev1: &[u16], curr_row: &[u16], p_x: usize) -> i32 {
+fn pjg_aavrg_interior(prev2: &[u16], prev1: &[u16], curr_row: &[u16], p_x: usize) -> u32 {
     const W0: u32 = ABS_CTX_WEIGHTS[0];
     const W1: u32 = ABS_CTX_WEIGHTS[1];
     const W2: u32 = ABS_CTX_WEIGHTS[2];
@@ -49,13 +49,15 @@ fn pjg_aavrg_interior(prev2: &[u16], prev1: &[u16], curr_row: &[u16], p_x: usize
     const W4: u32 = ABS_CTX_WEIGHTS[4];
     const W5: u32 = ABS_CTX_WEIGHTS[5];
 
+    let p1 = &prev1[p_x - 1..p_x + 2];
+    let cr = &curr_row[p_x - 2..p_x];
     let ctx_avr = u32::from(prev2[p_x]) * W0
-        + u32::from(prev1[p_x - 1]) * W1
-        + u32::from(prev1[p_x]) * W2
-        + u32::from(prev1[p_x + 1]) * W3
-        + u32::from(curr_row[p_x - 2]) * W4
-        + u32::from(curr_row[p_x - 1]) * W5;
-    ((ctx_avr + (ABS_CTX_WEIGHT_SUM / 2)) / ABS_CTX_WEIGHT_SUM) as i32
+        + u32::from(p1[0]) * W1
+        + u32::from(p1[1]) * W2
+        + u32::from(p1[2]) * W3
+        + u32::from(cr[0]) * W4
+        + u32::from(cr[1]) * W5;
+    (ctx_avr + (ABS_CTX_WEIGHT_SUM / 2)) / ABS_CTX_WEIGHT_SUM
 }
 
 #[cold]
@@ -76,7 +78,7 @@ fn pjg_aavrg_row(
     const W5: u32 = ABS_CTX_WEIGHTS[5];
 
     if p_y >= 2 && p_x >= 2 && r_x >= 1 {
-        return pjg_aavrg_interior(prev2, prev1, curr, p_x);
+        return pjg_aavrg_interior(prev2, prev1, curr, p_x) as i32;
     }
 
     let mut ctx_avr = 0u32;
@@ -148,6 +150,8 @@ fn pjg_lakh_context_rows(
     pred_cf: &[i64; 8],
     q0: u16,
     q0_recip: Option<u64>,
+    max_valn: i32,
+    max_valp: i32,
 ) -> i32 {
     let mut pred: i64 = 0;
 
@@ -178,7 +182,7 @@ fn pjg_lakh_context_rows(
     }
     pred += i64::from(nbr_b0);
 
-    pred.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    pred.clamp(i64::from(max_valn), i64::from(max_valp)) as i32
 }
 
 enum TopBitModel {
@@ -728,6 +732,7 @@ fn pjg_encode_ac_high(
             let curr_r = &mut curr[..w];
             let prev_sgn_r = &prev_sgn[1..w + 1];
             let curr_sgn_r = &mut curr_sgn[..w + 1];
+            let interior_row = p_y >= 2;
 
             let mut p_x = 0usize;
             while p_x < row_w {
@@ -741,27 +746,26 @@ fn pjg_encode_ac_high(
                     z_cur = zdst_row[p_x];
                 }
                 let snum = i32::from(segm_tab[usize::from(z_cur & 63)]);
-                let ctx_avr = if p_y >= 2 && p_x >= 2 && p_x + 1 < w {
-                    pjg_aavrg_interior(prev2_r, prev1_r, curr_r, p_x)
+                let ctx_len = if interior_row && p_x >= 2 && p_x + 1 < w {
+                    bitlen_1024_u32(pjg_aavrg_interior(prev2_r, prev1_r, curr_r, p_x))
                 } else {
                     let r_x = w - (p_x + 1);
-                    pjg_aavrg_row(prev2_r, prev1_r, curr_r, p_y, p_x, r_x)
+                    bitlen_1024p(pjg_aavrg_row(prev2_r, prev1_r, curr_r, p_y, p_x, r_x))
                 };
-                let ctx_sgn = i32::from(curr_sgn_r[p_x]) + 3 * i32::from(prev_sgn_r[p_x]);
-                let ctx_len = bitlen_1024p(ctx_avr);
 
                 let cval = band_row[p_x];
                 if cval == 0 {
                     mod_len.encode_ctx2(enc, ctx_len, snum, excl_mask, excl_sb0, 0)?;
                 } else {
                     let absv = abs_val_i16(cval);
-                    let clen = bitlen_1024p(absv);
+                    let clen = bitlen_1024_u32(absv as u32);
                     let sgn = u8::from(cval <= 0);
                     mod_len.encode_ctx2(enc, ctx_len, snum, excl_mask, excl_sb0, clen)?;
                     for bp in (0..=(clen - 2)).rev() {
                         let bt = bit_n_i32(absv, bp as u32);
                         mod_res.encode_ctx(enc, snum, bp, bt)?;
                     }
+                    let ctx_sgn = i32::from(curr_sgn_r[p_x]) + 3 * i32::from(prev_sgn_r[p_x]);
                     mod_sgn.encode_ctx(enc, ctx_sgn, sgn)?;
 
                     curr_r[p_x] = absv as u16;
@@ -898,6 +902,7 @@ fn pjg_decode_ac_high(
             let curr_r = &mut curr[..w];
             let prev_sgn_r = &prev_sgn[1..w + 1];
             let curr_sgn_r = &mut curr_sgn[..w + 1];
+            let interior_row = p_y >= 2;
 
             let mut p_x = 0usize;
             while p_x < row_w {
@@ -911,14 +916,12 @@ fn pjg_decode_ac_high(
                     z_cur = zdst_row[p_x];
                 }
                 let snum = i32::from(segm_tab[usize::from(z_cur & 63)]);
-                let ctx_avr = if p_y >= 2 && p_x >= 2 && p_x + 1 < w {
-                    pjg_aavrg_interior(prev2_r, prev1_r, curr_r, p_x)
+                let ctx_len = if interior_row && p_x >= 2 && p_x + 1 < w {
+                    bitlen_1024_u32(pjg_aavrg_interior(prev2_r, prev1_r, curr_r, p_x))
                 } else {
                     let r_x = w - (p_x + 1);
-                    pjg_aavrg_row(prev2_r, prev1_r, curr_r, p_y, p_x, r_x)
+                    bitlen_1024p(pjg_aavrg_row(prev2_r, prev1_r, curr_r, p_y, p_x, r_x))
                 };
-                let ctx_sgn = i32::from(curr_sgn_r[p_x]) + 3 * i32::from(prev_sgn_r[p_x]);
-                let ctx_len = bitlen_1024p(ctx_avr);
 
                 let clen = i32::from(mod_len.decode_ctx2(
                     dec,
@@ -933,6 +936,7 @@ fn pjg_decode_ac_high(
                         let bt = mod_res.decode_ctx(dec, snum, bp)?;
                         absv = (absv << 1) | i32::from(bt);
                     }
+                    let ctx_sgn = i32::from(curr_sgn_r[p_x]) + 3 * i32::from(prev_sgn_r[p_x]);
                     let sgn = mod_sgn.decode_ctx(dec, ctx_sgn)?;
 
                     band_row[p_x] = if sgn == 0 { absv as i16 } else { -(absv as i16) };
@@ -1127,6 +1131,8 @@ fn pjg_encode_ac_low(
                             &pred_cf,
                             q0,
                             q0_recip,
+                            max_valn,
+                            max_valp,
                         )
                     } else {
                         0
@@ -1141,25 +1147,29 @@ fn pjg_encode_ac_low(
                         &pred_cf,
                         q0,
                         q0_recip,
+                        max_valn,
+                        max_valp,
                     )
                 } else {
                     0
                 };
-                let ctx_lak = clamped_i32(max_valn, max_valp, ctx_lak);
-                let ctx_len = bitlen_2048n(ctx_lak);
+                debug_assert!(max_valp <= 2047 && (-2047..=2047).contains(&ctx_lak));
+                let ctx_abs = ctx_lak.unsigned_abs();
+                let ctx_len = bit_length_u32(ctx_abs);
 
                 let cval = b0_row[p_x];
                 if cval == 0 {
                     mod_len.encode_ctx2(enc, ctx_len, zdst_cur, excl_mask, excl_sb0, 0)?;
                 } else {
                     let absv = abs_val_i16(cval);
-                    let clen = bitlen_2048n(absv);
+                    debug_assert!((0..=2047).contains(&absv));
+                    let clen = bit_length_u32(absv as u32);
                     let sgn = u8::from(cval <= 0);
                     mod_len.encode_ctx2(enc, ctx_len, zdst_cur, excl_mask, excl_sb0, clen)?;
 
                     let mut bp = clen - 2;
                     let mut ctx_res = if bp >= thrs_bp { 1i32 } else { 0i32 };
-                    let ctx_abs = abs_val_i32(ctx_lak);
+                    let ctx_abs = ctx_abs as i32;
                     let ctx_sgn = if ctx_lak == 0 {
                         0
                     } else if ctx_lak > 0 {
@@ -1359,6 +1369,8 @@ fn pjg_decode_ac_low(
                             &pred_cf,
                             q0,
                             q0_recip,
+                            max_valn,
+                            max_valp,
                         )
                     } else {
                         0
@@ -1373,12 +1385,15 @@ fn pjg_decode_ac_low(
                         &pred_cf,
                         q0,
                         q0_recip,
+                        max_valn,
+                        max_valp,
                     )
                 } else {
                     0
                 };
-                let ctx_lak = clamped_i32(max_valn, max_valp, ctx_lak);
-                let ctx_len = bitlen_2048n(ctx_lak);
+                debug_assert!(max_valp <= 2047 && (-2047..=2047).contains(&ctx_lak));
+                let ctx_abs = ctx_lak.unsigned_abs();
+                let ctx_len = bit_length_u32(ctx_abs);
 
                 let clen = i32::from(mod_len.decode_ctx2(
                     dec,
@@ -1390,7 +1405,7 @@ fn pjg_decode_ac_low(
                 if clen != 0 {
                     let mut bp = clen - 2;
                     let mut ctx_res = if bp >= thrs_bp { 1i32 } else { 0i32 };
-                    let ctx_abs = abs_val_i32(ctx_lak);
+                    let ctx_abs = ctx_abs as i32;
                     let ctx_sgn = if ctx_lak == 0 {
                         0
                     } else if ctx_lak > 0 {
@@ -1474,22 +1489,22 @@ fn pjg_encode_dc(
         let row_w = w.min(bc - dpos);
         let dc_row = &dc_band[dpos..dpos + row_w];
         let zdst_row = &zdstls[dpos..dpos + row_w];
+        let interior_row = p_y >= 2;
         for p_x in 0..row_w {
             let snum = i32::from(segm_tab[usize::from(zdst_row[p_x] & 63)]);
-            let ctx_avr = if p_y >= 2 && p_x >= 2 && p_x + 1 < w {
-                pjg_aavrg_interior(&prev2, &prev1, &curr, p_x)
+            let ctx_len = if interior_row && p_x >= 2 && p_x + 1 < w {
+                bitlen_1024_u32(pjg_aavrg_interior(&prev2, &prev1, &curr, p_x))
             } else {
                 let r_x = w - (p_x + 1);
-                pjg_aavrg_row(&prev2, &prev1, &curr, p_y, p_x, r_x)
+                bitlen_1024p(pjg_aavrg_row(&prev2, &prev1, &curr, p_y, p_x, r_x))
             };
-            let ctx_len = bitlen_1024p(ctx_avr);
 
             let cval = dc_row[p_x];
             if cval == 0 {
                 mod_len.encode_ctx2(enc, ctx_len, snum, 0, dc_syms, 0)?;
             } else {
                 let absv = abs_val_i16(cval);
-                let clen = bitlen_1024p(absv);
+                let clen = bitlen_1024_u32(absv as u32);
                 let sgn = u8::from(cval <= 0);
                 mod_len.encode_ctx2(enc, ctx_len, snum, 0, dc_syms, clen)?;
                 for bp in (0..=(clen - 2)).rev() {
@@ -1553,15 +1568,15 @@ fn pjg_decode_dc(
         let row_w = w.min(bc - dpos);
         let dc_row = &mut dc_band[dpos..dpos + row_w];
         let zdst_row = &zdstls[dpos..dpos + row_w];
+        let interior_row = p_y >= 2;
         for p_x in 0..row_w {
             let snum = i32::from(segm_tab[usize::from(zdst_row[p_x] & 63)]);
-            let ctx_avr = if p_y >= 2 && p_x >= 2 && p_x + 1 < w {
-                pjg_aavrg_interior(&prev2, &prev1, &curr, p_x)
+            let ctx_len = if interior_row && p_x >= 2 && p_x + 1 < w {
+                bitlen_1024_u32(pjg_aavrg_interior(&prev2, &prev1, &curr, p_x))
             } else {
                 let r_x = w - (p_x + 1);
-                pjg_aavrg_row(&prev2, &prev1, &curr, p_y, p_x, r_x)
+                bitlen_1024p(pjg_aavrg_row(&prev2, &prev1, &curr, p_y, p_x, r_x))
             };
-            let ctx_len = bitlen_1024p(ctx_avr);
 
             let clen = i32::from(mod_len.decode_ctx2(dec, ctx_len, snum, 0, dc_syms)?);
             if clen != 0 {

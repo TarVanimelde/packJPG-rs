@@ -138,27 +138,27 @@ Pushing a `v*` tag triggers [`.github/workflows/release.yml`](./.github/workflow
 
 | Case | Input (B) | PJG (B) | Rust Compress | C++ Compress | C Ratio | Rust Decompress | C++ Decompress | D Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `thumb_64x64_base` | 1,276 | 1,096 | 0.67 ms | 1.17 ms | 0.57× | 0.71 ms | 1.09 ms | 0.65× |
-| `web_1024x768_base` | 210,165 | 155,711 | 65.26 ms | 113.96 ms | 0.57× | 63.38 ms | 121.65 ms | 0.52× |
-| `prog_1280x960_420` | 304,993 | 241,664 | 116.37 ms | 191.21 ms | 0.61× | 112.80 ms | 216.04 ms | 0.52× |
-| `photo_2048x1536_444` | 2,143,101 | 1,681,269 | 703.70 ms | 1,231.28 ms | 0.57× | 681.87 ms | 1,330.03 ms | 0.51× |
+| `thumb_64x64_base` | 1,276 | 1,096 | 0.62 ms | 1.10 ms | 0.56× | 0.65 ms | 1.04 ms | 0.63× |
+| `web_1024x768_base` | 210,165 | 155,711 | 54.12 ms | 112.70 ms | 0.48× | 58.06 ms | 117.29 ms | 0.50× |
+| `prog_1280x960_420` | 304,993 | 241,664 | 104.83 ms | 190.01 ms | 0.55× | 109.09 ms | 213.56 ms | 0.51× |
+| `photo_2048x1536_444` | 2,143,101 | 1,681,269 | 594.22 ms | 1,226.98 ms | 0.48× | 639.81 ms | 1,298.87 ms | 0.49× |
 
-Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **Rust 30,816 KiB (30.09 MiB)** vs. **C++ 35,204 KiB (34.38 MiB)**.
+Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **Rust 30,848 KiB (30.13 MiB)** vs. **C++ 35,204 KiB (34.38 MiB)**.
 
 ### WebAssembly Artifacts & Runtime Benchmarks (Rust `wasm-bindgen` vs. Emscripten)
 
 | Implementation | `packjpg.wasm` (raw / gz / br) | `packjpg.js` (raw / gz / br) | Total Brotli |
 | --- | --- | --- | ---: |
-| Rust `wasm-bindgen` (`+simd128`, `wasm-opt -Os`) | 192,742 / 78,731 / 62,978 B | 8,017 / 2,015 / 1,800 B | 64,778 B |
+| Rust `wasm-bindgen` (`+simd128`, `wasm-opt -Os`) | 190,574 / 78,061 / 62,422 B | 8,017 / 2,015 / 1,800 B | 64,222 B |
 | Emscripten C++ (`-O3 -flto`) | 183,442 / 56,391 / 45,059 B | 8,959 / 3,238 / 2,924 B | 47,983 B |
 
 | Case | Rust C (ms) | Em C (ms) | Rust D (ms) | Em D (ms) | Rust Peak Heap | Em Peak Heap |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `thumb_64x64_base` | 1.04 | 2.20 | 0.99 | 1.98 | 1.19 MiB | 16.00 MiB |
-| `web_1024x768_base` | 73.64 | 137.83 | 71.39 | 143.17 | 4.50 MiB | 16.00 MiB |
-| `prog_1280x960_420` | 146.60 | 236.34 | 142.27 | 260.47 | 6.13 MiB | 16.00 MiB |
-| `photo_2048x1536_444` | 811.35 | 1,541.29 | 787.27 | 1,617.36 | 32.31 MiB | 40.00 MiB |
-| `synthetic_4096x2560` | 42.28 | 65.24 | 62.60 | 104.09 | 27.25 MiB | 27.75 MiB |
+| `thumb_64x64_base` | 1.00 | 2.26 | 1.01 | 2.19 | 1.19 MiB | 16.00 MiB |
+| `web_1024x768_base` | 63.41 | 139.57 | 66.62 | 145.37 | 4.50 MiB | 16.00 MiB |
+| `prog_1280x960_420` | 125.38 | 231.58 | 130.78 | 256.13 | 6.13 MiB | 16.00 MiB |
+| `photo_2048x1536_444` | 684.65 | 1,553.63 | 725.06 | 1,603.23 | 32.31 MiB | 40.00 MiB |
+| `synthetic_4096x2560` | 41.29 | 65.19 | 52.68 | 104.73 | 27.25 MiB | 27.75 MiB |
 
 ---
 

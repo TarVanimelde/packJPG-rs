@@ -176,6 +176,32 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
+    pub fn ensure_bits_25(&mut self) -> bool {
+        if self.bits_left < 25 {
+            self.refill();
+            if self.bits_left < 25 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline(always)]
+    pub fn peek_9_unchecked(&self) -> usize {
+        debug_assert!(self.bits_left >= 9);
+        (self.bit_buf >> 55) as usize
+    }
+
+    #[inline(always)]
+    pub fn read_unchecked_nz(&mut self, n: u32) -> u32 {
+        debug_assert!((1..=16).contains(&n) && self.bits_left >= n);
+        let val = (self.bit_buf >> (64 - n)) as u32;
+        self.bit_buf <<= n;
+        self.bits_left -= n;
+        val
+    }
+
+    #[inline(always)]
     pub fn read(&mut self, nbits: i32) -> u32 {
         if nbits <= 0 {
             return 0;
@@ -417,21 +443,28 @@ impl BitWriter {
             return true;
         }
         debug_assert!(num_bits <= 32);
-        let v = if num_bits >= 32 {
-            u64::from(val)
+        let masked = if num_bits >= 32 {
+            val
         } else {
-            u64::from(val) & ((1u64 << num_bits) - 1)
+            val & ((1u32 << num_bits) - 1)
         };
+        self.write_u32_clean(masked, num_bits)
+    }
 
+    #[inline(always)]
+    pub fn write_u32_clean(&mut self, val: u32, num_bits: u32) -> bool {
+        debug_assert!((1..=32).contains(&num_bits));
+        debug_assert!(num_bits == 32 || val < (1u32 << num_bits));
+        let v = u64::from(val);
         let used = u32::from(self.bits_used);
-        if used + num_bits < 64 {
+        let new_used = used + num_bits;
+        if new_used < 64 {
             self.bit_buf = (self.bit_buf << num_bits) | v;
-            self.bits_used = (used + num_bits) as u8;
+            self.bits_used = new_used as u8;
             return true;
         }
-
         let hi = 64 - used;
-        let rem = used + num_bits - 64;
+        let rem = new_used - 64;
         let word = (self.bit_buf << hi) | (v >> rem);
         if !self.push_u64(word) {
             return false;
