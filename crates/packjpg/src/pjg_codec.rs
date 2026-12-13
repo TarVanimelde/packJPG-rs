@@ -9,7 +9,9 @@ use crate::context::{
     JpegBuffers, ScanParams, APP_NAME, APP_VERSION, PJG_MAGIC,
 };
 use crate::error::{CodecError, StageId, WarningState};
-use crate::jpeg_codec::{jpg_parse_dht_counts, jpg_rebuild_header, jpg_setup_imginfo};
+use crate::jpeg_codec::{
+    jpg_parse_dht_counts, jpg_rebuild_header_with_stage, jpg_setup_imginfo,
+};
 use crate::math::{
     abs_val_i16, bit_length_u32, bit_n_i32, bitlen_1024_u32, bitlen_1024p, clamped_i32,
     dct_rescale, lbits_u8,
@@ -192,6 +194,12 @@ enum TopBitModel {
 
 impl TopBitModel {
     fn new(nois_trs: i32) -> Result<Self, CodecError> {
+        if !(0..=10).contains(&nois_trs) {
+            return Err(CodecError::fatal(
+                StageId::PackPjg,
+                "invalid compression settings",
+            ));
+        }
         if nois_trs <= 6 {
             Ok(Self::Flat(FlatModelB3::new(nois_trs.max(4) as u32, 255)?))
         } else {
@@ -586,7 +594,7 @@ fn pjg_encode_zdst_low(
     let ctx_zdst = &coeffs.zdstdata[cmp][..bc];
 
     for dpos in 0..bc {
-        model.encode_ctx2(
+        model.encode_ctx2_fast(
             enc,
             (i32::from(ctx_zdst[dpos]) + 3) / 7,
             i32::from(ctx_eobx[dpos]),
@@ -596,7 +604,7 @@ fn pjg_encode_zdst_low(
         )?;
     }
     for dpos in 0..bc {
-        model.encode_ctx2(
+        model.encode_ctx2_fast(
             enc,
             (i32::from(ctx_zdst[dpos]) + 3) / 7,
             i32::from(ctx_eoby[dpos]),
@@ -623,7 +631,7 @@ fn pjg_decode_zdst_low(
     let ctx_zdst = &coeffs.zdstdata[cmp][..bc];
 
     for dpos in 0..bc {
-        zdstls_x[dpos] = model.decode_ctx2(
+        zdstls_x[dpos] = model.decode_ctx2_fast(
             dec,
             (i32::from(ctx_zdst[dpos]) + 3) / 7,
             i32::from(ctx_eobx[dpos]),
@@ -632,7 +640,7 @@ fn pjg_decode_zdst_low(
         )? as u8;
     }
     for dpos in 0..bc {
-        zdstls_y[dpos] = model.decode_ctx2(
+        zdstls_y[dpos] = model.decode_ctx2_fast(
             dec,
             (i32::from(ctx_zdst[dpos]) + 3) / 7,
             i32::from(ctx_eoby[dpos]),
@@ -755,12 +763,12 @@ fn pjg_encode_ac_high(
 
                 let cval = band_row[p_x];
                 if cval == 0 {
-                    mod_len.encode_ctx2(enc, ctx_len, snum, excl_mask, excl_sb0, 0)?;
+                    mod_len.encode_ctx2_fast(enc, ctx_len, snum, excl_mask, excl_sb0, 0)?;
                 } else {
                     let absv = abs_val_i16(cval);
                     let clen = bitlen_1024_u32(absv as u32);
                     let sgn = u8::from(cval <= 0);
-                    mod_len.encode_ctx2(enc, ctx_len, snum, excl_mask, excl_sb0, clen)?;
+                    mod_len.encode_ctx2_fast(enc, ctx_len, snum, excl_mask, excl_sb0, clen)?;
                     for bp in (0..=(clen - 2)).rev() {
                         let bt = bit_n_i32(absv, bp as u32);
                         mod_res.encode_ctx(enc, snum, bp, bt)?;
@@ -923,7 +931,7 @@ fn pjg_decode_ac_high(
                     bitlen_1024p(pjg_aavrg_row(prev2_r, prev1_r, curr_r, p_y, p_x, r_x))
                 };
 
-                let clen = i32::from(mod_len.decode_ctx2(
+                let clen = i32::from(mod_len.decode_ctx2_fast(
                     dec,
                     ctx_len,
                     snum,
@@ -1159,13 +1167,13 @@ fn pjg_encode_ac_low(
 
                 let cval = b0_row[p_x];
                 if cval == 0 {
-                    mod_len.encode_ctx2(enc, ctx_len, zdst_cur, excl_mask, excl_sb0, 0)?;
+                    mod_len.encode_ctx2_fast(enc, ctx_len, zdst_cur, excl_mask, excl_sb0, 0)?;
                 } else {
                     let absv = abs_val_i16(cval);
                     debug_assert!((0..=2047).contains(&absv));
                     let clen = bit_length_u32(absv as u32);
                     let sgn = u8::from(cval <= 0);
-                    mod_len.encode_ctx2(enc, ctx_len, zdst_cur, excl_mask, excl_sb0, clen)?;
+                    mod_len.encode_ctx2_fast(enc, ctx_len, zdst_cur, excl_mask, excl_sb0, clen)?;
 
                     let mut bp = clen - 2;
                     let mut ctx_res = if bp >= thrs_bp { 1i32 } else { 0i32 };
@@ -1395,7 +1403,7 @@ fn pjg_decode_ac_low(
                 let ctx_abs = ctx_lak.unsigned_abs();
                 let ctx_len = bit_length_u32(ctx_abs);
 
-                let clen = i32::from(mod_len.decode_ctx2(
+                let clen = i32::from(mod_len.decode_ctx2_fast(
                     dec,
                     ctx_len,
                     zdst_cur,
@@ -1487,6 +1495,9 @@ fn pjg_encode_dc(
     let mut p_y = 0usize;
     while dpos < bc {
         let row_w = w.min(bc - dpos);
+        if row_w == 0 {
+            break;
+        }
         let dc_row = &dc_band[dpos..dpos + row_w];
         let zdst_row = &zdstls[dpos..dpos + row_w];
         let interior_row = p_y >= 2;
@@ -1501,12 +1512,12 @@ fn pjg_encode_dc(
 
             let cval = dc_row[p_x];
             if cval == 0 {
-                mod_len.encode_ctx2(enc, ctx_len, snum, 0, dc_syms, 0)?;
+                mod_len.encode_ctx2_fast(enc, ctx_len, snum, 0, dc_syms, 0)?;
             } else {
                 let absv = abs_val_i16(cval);
                 let clen = bitlen_1024_u32(absv as u32);
                 let sgn = u8::from(cval <= 0);
-                mod_len.encode_ctx2(enc, ctx_len, snum, 0, dc_syms, clen)?;
+                mod_len.encode_ctx2_fast(enc, ctx_len, snum, 0, dc_syms, clen)?;
                 for bp in (0..=(clen - 2)).rev() {
                     let bt = bit_n_i32(absv, bp as u32);
                     mod_res.encode_ctx(enc, snum, bp, bt)?;
@@ -1566,6 +1577,9 @@ fn pjg_decode_dc(
     let mut p_y = 0usize;
     while dpos < bc {
         let row_w = w.min(bc - dpos);
+        if row_w == 0 {
+            break;
+        }
         let dc_row = &mut dc_band[dpos..dpos + row_w];
         let zdst_row = &zdstls[dpos..dpos + row_w];
         let interior_row = p_y >= 2;
@@ -1578,7 +1592,7 @@ fn pjg_decode_dc(
                 bitlen_1024p(pjg_aavrg_row(&prev2, &prev1, &curr, p_y, p_x, r_x))
             };
 
-            let clen = i32::from(mod_len.decode_ctx2(dec, ctx_len, snum, 0, dc_syms)?);
+            let clen = i32::from(mod_len.decode_ctx2_fast(dec, ctx_len, snum, 0, dc_syms)?);
             if clen != 0 {
                 let mut absv = 1i32;
                 for bp in (0..=(clen - 2)).rev() {
@@ -1746,10 +1760,10 @@ pub fn predict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffSto
     let recip = recip_table();
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
-        if bc <= 1 {
+        let w = geom.cmpnfo[cmp].bch;
+        if bc <= 1 || w == 0 {
             continue;
         }
-        let w = geom.cmpnfo[cmp].bch;
         let h = geom.cmpnfo[cmp].bcv;
         let q0 = u32::from(geom.quant(cmp, 0));
         let absmaxp = geom.max_v(cmp, 0);
@@ -1769,7 +1783,7 @@ pub fn predict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffSto
         let row_ac = [ac(1), ac(5), ac(6), ac(14), ac(15), ac(27), ac(28)];
         let col_ac = [ac(2), ac(3), ac(9), ac(10), ac(20), ac(21), ac(35)];
 
-        if w > 0 && h > 0 && w * h == bc {
+        if w > 0 && h > 0 && w.checked_mul(h) == Some(bc) {
             for py in (1..h).rev() {
                 let row_off = py * w;
                 for px in (1..w).rev() {
@@ -1823,10 +1837,10 @@ pub fn unpredict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffS
     let recip = recip_table();
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
-        if bc <= 1 {
+        let w = geom.cmpnfo[cmp].bch;
+        if bc <= 1 || w == 0 {
             continue;
         }
-        let w = geom.cmpnfo[cmp].bch;
         let h = geom.cmpnfo[cmp].bcv;
         let q0 = u32::from(geom.quant(cmp, 0));
         let absmaxp = geom.max_v(cmp, 0);
@@ -1846,7 +1860,7 @@ pub fn unpredict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffS
         let row_ac = [ac(1), ac(5), ac(6), ac(14), ac(15), ac(27), ac(28)];
         let col_ac = [ac(2), ac(3), ac(9), ac(10), ac(20), ac(21), ac(35)];
 
-        if w > 0 && h > 0 && w * h == bc {
+        if w > 0 && h > 0 && w.checked_mul(h) == Some(bc) {
             for dpos in 1..w {
                 let pa = idct_with_dc(dc_band, &row_ac, w8x1_7, dpos - 1);
                 let xa = idct_ac_dot(&row_ac, w8x1_0, dpos);
@@ -1990,8 +2004,21 @@ pub fn pack_pjg(
     out: &mut Vec<u8>,
 ) -> Result<(), CodecError> {
     let stage = StageId::PackPjg;
+    settings.validate(stage)?;
+    pack_pjg_inner(bufs, geom, coeffs, settings, out, stage)
+        .map_err(|e| e.with_stage_if_none(stage))
+}
+
+fn pack_pjg_inner(
+    bufs: &mut JpegBuffers,
+    geom: &ImageGeometry,
+    coeffs: &mut CoeffStorage,
+    settings: &CodecSettings,
+    out: &mut Vec<u8>,
+    stage: StageId,
+) -> Result<(), CodecError> {
     if settings.disc_meta {
-        jpg_rebuild_header(&mut bufs.hdrdata)?;
+        jpg_rebuild_header_with_stage(&mut bufs.hdrdata, stage)?;
     }
 
     if bufs.hdrdata.len() > K_MAX_GENERIC_STREAM_BYTES
@@ -2067,6 +2094,21 @@ pub fn unpack_pjg(
     warnings: &mut WarningState,
 ) -> Result<(), CodecError> {
     let stage = StageId::UnpackPjg;
+    unpack_pjg_inner(reader, bufs, geom, scan, coeffs, settings, warnings, stage)
+        .map_err(|e| e.with_stage_if_none(stage))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_pjg_inner(
+    reader: &mut ByteReader<'_>,
+    bufs: &mut JpegBuffers,
+    geom: &mut ImageGeometry,
+    scan: &mut ScanParams,
+    coeffs: &mut CoeffStorage,
+    settings: &mut CodecSettings,
+    warnings: &mut WarningState,
+    stage: StageId,
+) -> Result<(), CodecError> {
     settings.auto_set = true;
 
     loop {
@@ -2146,7 +2188,7 @@ pub fn unpack_pjg(
 
     pjg_unoptimize_header(&mut bufs.hdrdata, stage)?;
     if settings.disc_meta {
-        jpg_rebuild_header(&mut bufs.hdrdata)?;
+        jpg_rebuild_header_with_stage(&mut bufs.hdrdata, stage)?;
     }
     jpg_setup_imginfo(
         &bufs.hdrdata,

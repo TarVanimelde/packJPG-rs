@@ -168,3 +168,213 @@ fn recursive_out_dir_parallel_batch_and_invalid_leaves_no_temp() {
         assert!(!name.ends_with(".tmp"), "stray temp file left behind: {name}");
     }
 }
+
+#[test]
+fn verify_works_with_discard_meta_and_custom_settings_pjg() {
+    let tmp = TempDir::new("ver_dm_custom");
+    let jpg = minimal_grayscale_jpeg();
+    let mut with_com = vec![0xFF, 0xD8, 0xFF, 0xFE, 0x00, 0x08, b'h', b'e', b'l', b'l', b'o', b'!'];
+    with_com.extend_from_slice(&jpg[2..]);
+
+    let com_jpg = tmp.path().join("meta.jpg");
+    let com_pjg = tmp.path().join("meta.pjg");
+    fs::write(&com_jpg, &with_com).unwrap();
+
+    // -d -ver compressing JPG -> PJG
+    let out_c = Command::new(bin_path())
+        .args(["-d", "-ver"])
+        .arg(&com_jpg)
+        .output()
+        .unwrap();
+    assert!(
+        out_c.status.success(),
+        "-d -ver compress failed: {}",
+        String::from_utf8_lossy(&out_c.stderr)
+    );
+    assert!(com_pjg.is_file());
+
+    // -d -ver decompressing a metadata-bearing PJG -> stripped JPG
+    let full_pjg = packjpg::compress(&with_com, &packjpg::CodecOptions::default()).unwrap();
+    let full_pjg_path = tmp.path().join("full.pjg");
+    let full_jpg_path = tmp.path().join("full.jpg");
+    fs::write(&full_pjg_path, &full_pjg).unwrap();
+    let out_d = Command::new(bin_path())
+        .args(["-d", "-ver"])
+        .arg(&full_pjg_path)
+        .output()
+        .unwrap();
+    assert!(
+        out_d.status.success(),
+        "-d -ver decompress failed: {}",
+        String::from_utf8_lossy(&out_d.stderr)
+    );
+    assert_eq!(fs::read(&full_jpg_path).unwrap(), jpg);
+
+    // Custom-settings PJG with -ver
+    let custom_opts = packjpg::CodecOptions {
+        custom_settings: Some(packjpg::CustomSettings {
+            nois_trs: [7, 2, 10, 0],
+            segm_cnt: [1, 17, 49, 10],
+        }),
+        ..packjpg::CodecOptions::default()
+    };
+    let custom_pjg = packjpg::compress(&jpg, &custom_opts).unwrap();
+    let custom_pjg_path = tmp.path().join("custom.pjg");
+    let custom_jpg_path = tmp.path().join("custom.jpg");
+    fs::write(&custom_pjg_path, &custom_pjg).unwrap();
+    let out_cust = Command::new(bin_path())
+        .args(["-ver", "-q"])
+        .arg(&custom_pjg_path)
+        .output()
+        .unwrap();
+    assert!(
+        out_cust.status.success(),
+        "custom -ver decompress failed: {}",
+        String::from_utf8_lossy(&out_cust.stderr)
+    );
+    assert_eq!(fs::read(&custom_jpg_path).unwrap(), jpg);
+}
+
+#[test]
+fn recursive_excludes_nested_out_and_rejects_collisions_and_long_names() {
+    let tmp = TempDir::new("collisions");
+    let jpg = minimal_grayscale_jpeg();
+
+    // 1. Nested -out directory is skipped cleanly on repeat -r invocation
+    let photos = tmp.path().join("photos");
+    let packed = photos.join("packed");
+    fs::create_dir_all(&photos).unwrap();
+    fs::write(photos.join("one.jpg"), &jpg).unwrap();
+
+    assert!(Command::new(bin_path())
+        .args(["-r", "-out"])
+        .arg(&packed)
+        .arg(&photos)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(packed.join("one.pjg").is_file());
+
+    // Second run must skip packed/ rather than creating packed/packed/one.jpg
+    let second = Command::new(bin_path())
+        .args(["-r", "-o", "-out"])
+        .arg(&packed)
+        .arg(&photos)
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    assert!(!packed.join("packed").exists());
+
+    // 2. Colliding outputs under -out fail cleanly before overwriting either input
+    let dir_a = tmp.path().join("a");
+    let dir_b = tmp.path().join("b");
+    let out_coll = tmp.path().join("coll_out");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("same.jpg"), &jpg).unwrap();
+    fs::write(dir_b.join("same.jpg"), &jpg).unwrap();
+    let coll = Command::new(bin_path())
+        .args(["-j2", "-o", "-out"])
+        .arg(&out_coll)
+        .arg(dir_a.join("same.jpg"))
+        .arg(dir_b.join("same.jpg"))
+        .output()
+        .unwrap();
+    assert_eq!(coll.status.code(), Some(1));
+    assert!(!out_coll.exists());
+
+    // 3. Input/output conflict: coexist p.jpg & p.pjg with -r -o does not clobber p.pjg
+    let mix = tmp.path().join("mix");
+    fs::create_dir_all(&mix).unwrap();
+    let pjg = packjpg::compress(&jpg, &packjpg::CodecOptions::default()).unwrap();
+    fs::write(mix.join("p.jpg"), &jpg).unwrap();
+    fs::write(mix.join("p.pjg"), &pjg).unwrap();
+    let conflict = Command::new(bin_path())
+        .args(["-r", "-o"])
+        .arg(&mix)
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(1));
+    assert_eq!(fs::read(mix.join("p.pjg")).unwrap(), pjg);
+
+    // 4. Long filename near NAME_MAX (240 chars) + large -j without panic
+    let long_name = format!("{}.jpg", "a".repeat(235));
+    let long_path = tmp.path().join(&long_name);
+    fs::write(&long_path, &jpg).unwrap();
+    let long_out = Command::new(bin_path())
+        .args(["-j", "256"])
+        .arg(&long_path)
+        .output()
+        .unwrap();
+    assert!(
+        long_out.status.success(),
+        "long filename failed: {}",
+        String::from_utf8_lossy(&long_out.stderr)
+    );
+    let expected_pjg = tmp.path().join(format!("{}.pjg", "a".repeat(235)));
+    assert!(expected_pjg.is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_symlinks_non_utf8_and_numeric_dir_under_j() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("unix_edge");
+    let jpg = minimal_grayscale_jpeg();
+
+    // 1. Cyclic + dangling symlinks inside -r directory are skipped safely
+    let tree = tmp.path().join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(tree.join("valid.jpg"), &jpg).unwrap();
+    symlink("/nonexistent/target/nowhere", tree.join("dangling.jpg")).unwrap();
+    symlink(".", tree.join("self_loop")).unwrap();
+
+    let sym_run = Command::new(bin_path())
+        .args(["-r"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert!(
+        sym_run.status.success(),
+        "symlink dir run failed: {}",
+        String::from_utf8_lossy(&sym_run.stderr)
+    );
+    assert!(tree.join("valid.pjg").is_file());
+
+    // 2. Non-UTF-8 input filename converts cleanly
+    let non_utf8_name = OsStr::from_bytes(b"caf\xff.jpg");
+    let non_utf8_path = tmp.path().join(non_utf8_name);
+    let non_utf8_pjg = tmp.path().join(OsStr::from_bytes(b"caf\xff.pjg"));
+    fs::write(&non_utf8_path, &jpg).unwrap();
+    let nu_run = Command::new(bin_path()).arg(&non_utf8_path).output().unwrap();
+    assert!(
+        nu_run.status.success(),
+        "non-UTF-8 path failed: {}",
+        String::from_utf8_lossy(&nu_run.stderr)
+    );
+    assert_eq!(
+        fs::read(&non_utf8_pjg).unwrap(),
+        packjpg::compress(&jpg, &packjpg::CodecOptions::default()).unwrap()
+    );
+
+    // 3. Bare -j followed by an existing numeric directory converts the directory cleanly
+    let num_dir = tmp.path().join("2024");
+    fs::create_dir_all(&num_dir).unwrap();
+    fs::write(num_dir.join("pic.jpg"), &jpg).unwrap();
+    let num_run = Command::new(bin_path())
+        .current_dir(tmp.path())
+        .args(["-r", "-j", "2024"])
+        .output()
+        .unwrap();
+    assert!(
+        num_run.status.success(),
+        "numeric dir after -j failed: {}",
+        String::from_utf8_lossy(&num_run.stderr)
+    );
+    assert!(num_dir.join("pic.pjg").is_file());
+}
+

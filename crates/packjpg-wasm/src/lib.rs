@@ -4,6 +4,9 @@ use wasm_bindgen::prelude::*;
 fn copy_input(input: &js_sys::Uint8Array) -> Result<Vec<u8>, JsError> {
     let len = usize::try_from(input.length())
         .map_err(|_| JsError::new("input exceeds addressable WebAssembly memory"))?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
     let mut buf = Vec::new();
     buf.try_reserve_exact(len)
         .map_err(|_| JsError::new("out of memory error"))?;

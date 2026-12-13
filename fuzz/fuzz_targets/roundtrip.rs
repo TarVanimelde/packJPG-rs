@@ -8,15 +8,25 @@ fn has_clean_stripped_header(jpg: &[u8]) -> bool {
         return false;
     }
     let mut pos = 2usize;
-    while pos + 4 <= jpg.len() {
-        if jpg[pos] != 0xFF {
+    while pos + 2 <= jpg.len() {
+        while pos < jpg.len() && jpg[pos] == 0xFF && pos + 1 < jpg.len() && jpg[pos + 1] == 0xFF {
+            pos += 1;
+        }
+        if pos + 2 > jpg.len() || jpg[pos] != 0xFF {
             return false;
         }
         let seg_type = jpg[pos + 1];
-        if seg_type == 0xDA {
+        if seg_type == 0xD9 {
             return true;
         }
         if (0xE0..=0xEF).contains(&seg_type) || seg_type == 0xFE {
+            return false;
+        }
+        if seg_type == 0x01 || (0xD0..=0xD7).contains(&seg_type) || seg_type == 0xD8 {
+            pos += 2;
+            continue;
+        }
+        if pos + 4 > jpg.len() {
             return false;
         }
         let len = 2usize + usize::from(u16::from_be_bytes([jpg[pos + 2], jpg[pos + 3]]));
@@ -24,6 +34,24 @@ fn has_clean_stripped_header(jpg: &[u8]) -> bool {
             return false;
         }
         pos += len;
+        if seg_type == 0xDA {
+            while pos < jpg.len() {
+                if jpg[pos] != 0xFF {
+                    pos += 1;
+                } else if pos + 1 < jpg.len() {
+                    let b = jpg[pos + 1];
+                    if b == 0x00 || (0xD0..=0xD7).contains(&b) {
+                        pos += 2;
+                    } else if b == 0xFF {
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
     }
     false
 }
@@ -34,7 +62,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let fmt = probe_format(data);
-    let sel = data[data.len() - 1];
+    let sel = data[data.len() / 2] ^ data[data.len() - 1] ^ (data.len() as u8);
     let strict = CodecOptions::default();
 
     // Oracle 1: Strict round-trip (compress -> decompress == original; decompress succeeds cleanly)

@@ -134,6 +134,36 @@ int oracle_compress_custom(
     int* out_errlevel,
     char* err_buf,
     std::size_t err_buf_len) {
+    if (out_ptr) {
+        *out_ptr = nullptr;
+    }
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (out_errlevel) {
+        *out_errlevel = 2;
+    }
+    if (!nois_trs_4 || !segm_cnt_4) {
+        if (err_buf && err_buf_len > 0) {
+            std::snprintf(err_buf, err_buf_len, "null compression settings pointer");
+        }
+        return 0;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (nois_trs_4[i] > 10 || segm_cnt_4[i] < 1 || segm_cnt_4[i] > 49) {
+            if (err_buf && err_buf_len > 0) {
+                std::snprintf(err_buf, err_buf_len, "invalid compression settings");
+            }
+            return 0;
+        }
+    }
+    if (!in_ptr || in_len < 2 || in_ptr[0] != 0xFF || in_ptr[1] != 0xD8) {
+        if (err_buf && err_buf_len > 0) {
+            std::snprintf(err_buf, err_buf_len, "compress_custom expects a JPEG input stream");
+        }
+        return 0;
+    }
+
     CodecContext ctx;
     ctx.disc_meta = (discard_meta != 0);
     ctx.err_tol = std::clamp(err_tol, 1, 2);

@@ -97,7 +97,7 @@ pub struct EncodeHuffTables {
     pub htset: [[bool; 4]; 2],
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct JpegBuffers {
     pub hdrdata: Vec<u8>,
     pub huffdata: Vec<u8>,
@@ -109,6 +109,23 @@ pub struct JpegBuffers {
     pub rstc: usize,
     pub scnc: usize,
     pub padbit: i8,
+}
+
+impl Default for JpegBuffers {
+    fn default() -> Self {
+        Self {
+            hdrdata: Vec::new(),
+            huffdata: Vec::new(),
+            grbgdata: Vec::new(),
+            rstp: Vec::new(),
+            scnp: Vec::new(),
+            rst_err: Vec::new(),
+            has_rst_err: false,
+            rstc: 0,
+            scnc: 0,
+            padbit: -1,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +252,18 @@ pub struct CustomSettings {
     pub segm_cnt: [u8; 4],
 }
 
+impl CustomSettings {
+    pub fn validate(&self, stage: StageId) -> Result<(), CodecError> {
+        if self.nois_trs.iter().all(|&v| v <= 10)
+            && self.segm_cnt.iter().all(|&v| (1..=49).contains(&v))
+        {
+            Ok(())
+        } else {
+            Err(CodecError::fatal(stage, "invalid compression settings"))
+        }
+    }
+}
+
 impl Default for CustomSettings {
     fn default() -> Self {
         Self {
@@ -268,6 +297,19 @@ pub struct CodecSettings {
     pub auto_set: bool,
     pub nois_trs: [u8; 4],
     pub segm_cnt: [u8; 4],
+}
+
+impl CodecSettings {
+    pub fn validate(&self, stage: StageId) -> Result<(), CodecError> {
+        if self.auto_set
+            || (self.nois_trs.iter().all(|&v| v <= 10)
+                && self.segm_cnt.iter().all(|&v| (1..=49).contains(&v)))
+        {
+            Ok(())
+        } else {
+            Err(CodecError::fatal(stage, "invalid compression settings"))
+        }
+    }
 }
 
 impl From<&CodecOptions> for CodecSettings {

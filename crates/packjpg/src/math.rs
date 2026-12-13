@@ -91,12 +91,35 @@ pub const fn envli(s: u32, v: i32) -> i32 {
     if v > 0 {
         v
     } else {
+        let bias = if s >= 31 { 0 } else { 1i64 << s };
+        ((v as i64) - 1 + bias) as i32
+    }
+}
+
+#[inline(always)]
+pub(crate) const fn envli_fast(s: u32, v: i32) -> i32 {
+    debug_assert!(s <= 16);
+    if v > 0 {
+        v
+    } else {
         (v - 1) + (1i32 << s)
     }
 }
 
 #[inline(always)]
 pub const fn devli(s: u32, n: u32) -> i16 {
+    if s == 0 || s >= 32 {
+        0
+    } else if n >= (1u32 << (s - 1)) {
+        n as i16
+    } else {
+        ((n as i64) + 1 - (1i64 << s)) as i16
+    }
+}
+
+#[inline(always)]
+pub(crate) const fn devli_fast(s: u32, n: u32) -> i16 {
+    debug_assert!(s <= 16);
     if s == 0 {
         0
     } else if n >= (1u32 << (s - 1)) {
@@ -108,6 +131,17 @@ pub const fn devli(s: u32, n: u32) -> i16 {
 
 #[inline(always)]
 pub const fn devli_nz(s: u32, n: u32) -> i16 {
+    if s == 0 || s >= 32 {
+        0
+    } else if n >= (1u32 << (s - 1)) {
+        n as i16
+    } else {
+        ((n as i64) + 1 - (1i64 << s)) as i16
+    }
+}
+
+#[inline(always)]
+pub(crate) const fn devli_nz_fast(s: u32, n: u32) -> i16 {
     debug_assert!(s >= 1 && s <= 15);
     if n >= (1u32 << (s - 1)) {
         n as i16
@@ -118,11 +152,25 @@ pub const fn devli_nz(s: u32, n: u32) -> i16 {
 
 #[inline(always)]
 pub const fn e_envli(s: u32, v: i32) -> i32 {
+    let bias = if s >= 31 { 0 } else { 1i64 << s };
+    ((v as i64) - bias) as i32
+}
+
+#[inline(always)]
+pub(crate) const fn e_envli_fast(s: u32, v: i32) -> i32 {
+    debug_assert!(s <= 16);
     v - (1i32 << s)
 }
 
 #[inline(always)]
 pub const fn e_devli(s: u32, n: u32) -> i32 {
+    let bias = if s >= 31 { 0 } else { 1i64 << s };
+    ((n as i64) + bias) as i32
+}
+
+#[inline(always)]
+pub(crate) const fn e_devli_fast(s: u32, n: u32) -> i32 {
+    debug_assert!(s <= 16);
     (n as i32) + (1i32 << s)
 }
 
@@ -253,5 +301,22 @@ mod tests {
         assert_eq!(dct_rescale(-4096), -1);
         assert_eq!(dct_rescale(i32::MAX), 262144);
         assert_eq!(dct_rescale(i32::MIN), -262144);
+    }
+
+    #[test]
+    fn vli_extreme_domain_no_panic() {
+        let _ = envli(0, i32::MIN);
+        let _ = envli(31, i32::MIN);
+        let _ = envli(32, 0);
+        assert_eq!(devli(0, 0), 0);
+        let _ = devli(31, 0);
+        assert_eq!(devli(32, 0), 0);
+        assert_eq!(devli_nz(0, 0), 0);
+        let _ = devli_nz(31, u32::MAX);
+        assert_eq!(devli_nz(32, 0), 0);
+        let _ = e_envli(0, i32::MIN);
+        let _ = e_envli(32, i32::MIN);
+        let _ = e_devli(31, u32::MAX);
+        let _ = e_devli(32, u32::MAX);
     }
 }

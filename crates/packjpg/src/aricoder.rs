@@ -211,7 +211,7 @@ impl ArithmeticBitWriter {
     }
 
     #[inline(always)]
-    pub fn write_bits(&mut self, val: u64, count: u32) -> Result<(), AriError> {
+    pub(crate) fn write_bits(&mut self, val: u64, count: u32) -> Result<(), AriError> {
         debug_assert!((1..=63).contains(&count));
         debug_assert!(val < (1u64 << count));
         let used = u32::from(self.bits_used);
@@ -685,8 +685,7 @@ impl<'a> ArithmeticDecoder<'a> {
                 if (bits_left as u32) < e3 {
                     self.bit_buf = bit_buf;
                     self.bits_left = bits_left;
-                    self.ccode = ccode_local;
-                    return self.normalize_slow_e3_refill(clow_local, chigh_local);
+                    return self.normalize_slow_e3_refill(clow_local, chigh_local, ccode_local);
                 }
                 let bits = (bit_buf >> (64 - e3)) as u32;
                 bit_buf <<= e3;
@@ -702,7 +701,7 @@ impl<'a> ArithmeticDecoder<'a> {
             debug_assert!(clow_local <= ccode_local && ccode_local <= chigh_local);
             let e3 = (((!clow_local) | chigh_local) << 2 | 3).leading_zeros();
             if (bits_left as u32) < e3 {
-                return self.normalize_slow_e3_refill(clow_local, chigh_local);
+                return self.normalize_slow_e3_refill(clow_local, chigh_local, ccode_local);
             }
             let bits = (bit_buf >> (64 - e3)) as u32;
             bit_buf <<= e3;
@@ -741,13 +740,13 @@ impl<'a> ArithmeticDecoder<'a> {
         clow_local = (clow_local << k) & MASK100;
         chigh_local = (!((!chigh_local) << k)) & MASK100;
         ccode_local = ((ccode_local << k) | bits) & MASK100;
-        self.ccode = ccode_local;
 
         if ((clow_local & !chigh_local) & CODER_LIMIT025) != 0 {
-            return self.normalize_slow_e3_refill(clow_local, chigh_local);
+            return self.normalize_slow_e3_refill(clow_local, chigh_local, ccode_local);
         }
         self.chigh = chigh_local;
         self.clow = clow_local;
+        self.ccode = ccode_local;
         Ok(())
     }
 
@@ -757,8 +756,8 @@ impl<'a> ArithmeticDecoder<'a> {
         &mut self,
         mut clow_local: u32,
         mut chigh_local: u32,
+        mut ccode_local: u32,
     ) -> Result<(), AriError> {
-        let mut ccode_local = self.ccode;
         while clow_local >= CODER_LIMIT025 && chigh_local < CODER_LIMIT075 {
             clow_local &= CODER_LIMIT025 - 1;
             chigh_local ^= CODER_LIMIT025 + CODER_LIMIT050;
@@ -801,13 +800,23 @@ impl<'a> ArithmeticDecoder<'a> {
 
         let ccode_local = self.ccode;
         let clow_base = self.clow;
-        let chigh_local = clow_base + (self.cstep * s.high_count) - 1;
-        let clow_local = clow_base + (self.cstep * s.low_count);
+        if self.chigh < clow_base || self.chigh >= CODER_LIMIT100 {
+            return Err(AriError::Corrupted);
+        }
+        let range = u64::from(self.chigh - clow_base) + 1;
+        let hi_span = u64::from(self.cstep) * u64::from(s.high_count);
+        if hi_span == 0 || hi_span > range {
+            return Err(AriError::Corrupted);
+        }
+        let lo_span = u64::from(self.cstep) * u64::from(s.low_count);
+        let chigh_local = (u64::from(clow_base) + hi_span - 1) as u32;
+        let clow_local = (u64::from(clow_base) + lo_span) as u32;
 
         if ccode_local < clow_local || ccode_local > chigh_local {
             return Err(AriError::Corrupted);
         }
 
+        self.cstep = 0;
         self.normalize(clow_local, chigh_local)
     }
 
@@ -976,17 +985,17 @@ pub struct ModelS {
 
 impl ModelS {
     pub fn new(max_s: i32, max_c: i32, max_o: i32, c_lim: i32) -> Result<Self, AriError> {
-        let max_order_i = max_o + 1;
-        if !(0..8).contains(&max_order_i)
+        if !(-1..=6).contains(&max_o)
             || max_s <= 0
             || max_s > 65535
             || max_c < 0
-            || (max_order_i >= 2 && max_c == 0)
+            || (max_o >= 1 && max_c == 0)
             || c_lim <= 1
             || c_lim > 65535
         {
             return Err(AriError::InvalidModelSConfig);
         }
+        let max_order_i = max_o + 1;
 
         let max_symbol = max_s as usize;
         let max_context = max_c as usize;
@@ -1198,6 +1207,9 @@ impl ModelS {
     pub fn update_model(&mut self, symbol: i32) -> Result<(), AriError> {
         if symbol >= 0 {
             let sym = symbol as usize;
+            if sym >= self.max_symbol {
+                return Err(AriError::EncRange);
+            }
             let start_order = if self.current_order < 1 {
                 1
             } else {
@@ -1323,11 +1335,15 @@ impl ModelS {
     }
 
     #[inline(always)]
-    pub fn set_exclusion_mask(&mut self, mask: u64, sb0_count: usize) {
-        debug_assert!(self.use_bitmask);
+    pub fn set_exclusion_mask(&mut self, mask: u64, _sb0_count: usize) {
+        if !self.use_bitmask {
+            return;
+        }
         debug_assert!(self.sb_mask == 0);
-        self.sb_mask = mask;
-        self.sb0_count = sb0_count;
+        let valid_bits = u64::MAX >> (64 - self.max_symbol);
+        let masked = mask & valid_bits;
+        self.sb_mask = masked;
+        self.sb0_count = self.max_symbol - (masked.count_ones() as usize);
     }
 
     #[inline(always)]
@@ -1537,7 +1553,7 @@ impl ModelS {
     fn calc_esc_prob(local_symb: usize, added: usize, node_max_count: u16) -> u32 {
         if added == 0 {
             1
-        } else if local_symb == added {
+        } else if added >= local_symb {
             0
         } else {
             let new_sb0 = (local_symb - added) as u32;
@@ -2138,7 +2154,7 @@ impl FlatModelS2 {
         Ok(())
     }
 
-    #[inline(never)]
+    #[inline]
     pub fn encode_ctx2(
         &mut self,
         enc: &mut ArithmeticEncoder,
@@ -2148,6 +2164,32 @@ impl FlatModelS2 {
         excl_sb0: usize,
         c: i32,
     ) -> Result<(), AriError> {
+        let valid = ((1u32 << self.max_symbol) - 1) as u16;
+        if (excl_mask & !valid) != 0
+            || excl_sb0 == 0
+            || excl_sb0 != self.max_symbol - (excl_mask.count_ones() as usize)
+        {
+            return Err(AriError::Corrupted);
+        }
+        self.encode_ctx2_fast(enc, c1, c2, excl_mask, excl_sb0, c)
+    }
+
+    #[inline(never)]
+    pub(crate) fn encode_ctx2_fast(
+        &mut self,
+        enc: &mut ArithmeticEncoder,
+        c1: i32,
+        c2: i32,
+        excl_mask: u16,
+        excl_sb0: usize,
+        c: i32,
+    ) -> Result<(), AriError> {
+        let valid = ((1u32 << self.max_symbol) - 1) as u16;
+        debug_assert!(
+            (excl_mask & !valid) == 0
+                && excl_sb0 > 0
+                && excl_sb0 == self.max_symbol - (excl_mask.count_ones() as usize)
+        );
         let mc = self.max_context as u32;
         if ((c1 as u32) >= mc) | ((c2 as u32) >= mc) {
             return Err(AriError::Corrupted);
@@ -2340,7 +2382,7 @@ impl FlatModelS2 {
         Ok(decoded)
     }
 
-    #[inline(never)]
+    #[inline]
     pub fn decode_ctx2(
         &mut self,
         dec: &mut ArithmeticDecoder<'_>,
@@ -2349,6 +2391,31 @@ impl FlatModelS2 {
         excl_mask: u16,
         excl_sb0: usize,
     ) -> Result<u16, AriError> {
+        let valid = ((1u32 << self.max_symbol) - 1) as u16;
+        if (excl_mask & !valid) != 0
+            || excl_sb0 == 0
+            || excl_sb0 != self.max_symbol - (excl_mask.count_ones() as usize)
+        {
+            return Err(AriError::Corrupted);
+        }
+        self.decode_ctx2_fast(dec, c1, c2, excl_mask, excl_sb0)
+    }
+
+    #[inline(never)]
+    pub(crate) fn decode_ctx2_fast(
+        &mut self,
+        dec: &mut ArithmeticDecoder<'_>,
+        c1: i32,
+        c2: i32,
+        excl_mask: u16,
+        excl_sb0: usize,
+    ) -> Result<u16, AriError> {
+        let valid = ((1u32 << self.max_symbol) - 1) as u16;
+        debug_assert!(
+            (excl_mask & !valid) == 0
+                && excl_sb0 > 0
+                && excl_sb0 == self.max_symbol - (excl_mask.count_ones() as usize)
+        );
         let mc = self.max_context as u32;
         if ((c1 as u32) >= mc) | ((c2 as u32) >= mc) {
             return Err(AriError::Corrupted);
@@ -2453,6 +2520,17 @@ impl FlatBNode {
 
     #[inline(always)]
     fn update_and_rescale(&mut self, bit: u8, max_count: u16) {
+        let idx = usize::from(bit != 0);
+        let updated = self.counts[idx] + 1;
+        self.counts[idx] = updated;
+        if updated >= max_count {
+            self.rescale_cold();
+        }
+    }
+
+    #[inline(always)]
+    fn update_and_rescale_01(&mut self, bit: u8, max_count: u16) {
+        debug_assert!(bit <= 1);
         let idx = usize::from(bit & 1);
         let updated = self.counts[idx] + 1;
         self.counts[idx] = updated;
@@ -2489,7 +2567,7 @@ impl FlatModelB0 {
     #[inline]
     pub fn decode(&mut self, dec: &mut ArithmeticDecoder<'_>) -> Result<u8, AriError> {
         let bit = dec.decode_binary_small(u32::from(self.node.counts[0]), self.node.scale())?;
-        self.node.update_and_rescale(bit, self.max_count);
+        self.node.update_and_rescale_01(bit, self.max_count);
         Ok(bit)
     }
 
@@ -2543,7 +2621,7 @@ impl<const N: usize> FlatModelB1<N> {
         }
         let node = &mut self.nodes[ctx as usize];
         let bit = dec.decode_binary_small(u32::from(node.counts[0]), node.scale())?;
-        node.update_and_rescale(bit, self.max_count);
+        node.update_and_rescale_01(bit, self.max_count);
         Ok(bit)
     }
 
@@ -2561,7 +2639,11 @@ pub struct FlatModelB2 {
 
 impl FlatModelB2 {
     pub fn new(dim0: usize, c_lim: i32) -> Result<Self, AriError> {
-        if dim0 == 0 || c_lim <= 1 || c_lim > 2047 {
+        if dim0 == 0
+            || dim0 > ((i32::MAX as usize) >> 4)
+            || c_lim <= 1
+            || c_lim > 2047
+        {
             return Err(AriError::InvalidModelBConfig);
         }
         let total = dim0.checked_mul(16).ok_or(AriError::OutOfMemory)?;
@@ -2584,7 +2666,8 @@ impl FlatModelB2 {
         c1: i32,
         bit: u8,
     ) -> Result<(), AriError> {
-        if c0 < 0 || (c1 as u32) >= 16 {
+        let dim0 = (self.nodes.len() >> 4) as u32;
+        if ((c0 as u32) >= dim0) | ((c1 as u32) >= 16) {
             return Err(AriError::Corrupted);
         }
         let idx = ((c0 as usize) << 4) | (c1 as usize);
@@ -2603,7 +2686,8 @@ impl FlatModelB2 {
         c0: i32,
         c1: i32,
     ) -> Result<u8, AriError> {
-        if c0 < 0 || (c1 as u32) >= 16 {
+        let dim0 = (self.nodes.len() >> 4) as u32;
+        if ((c0 as u32) >= dim0) | ((c1 as u32) >= 16) {
             return Err(AriError::Corrupted);
         }
         let idx = ((c0 as usize) << 4) | (c1 as usize);
@@ -2611,7 +2695,7 @@ impl FlatModelB2 {
             return Err(AriError::Corrupted);
         };
         let bit = dec.decode_binary_small(u32::from(node.counts[0]), node.scale())?;
-        node.update_and_rescale(bit, self.max_count);
+        node.update_and_rescale_01(bit, self.max_count);
         Ok(bit)
     }
 
@@ -2700,7 +2784,7 @@ impl FlatModelB3 {
         }
         let node = &mut self.nodes[idx];
         let bit = dec.decode_binary_small(u32::from(node.counts[0]), node.scale())?;
-        node.update_and_rescale(bit, self.max_count);
+        node.update_and_rescale_01(bit, self.max_count);
         Ok(bit)
     }
 
@@ -2767,15 +2851,15 @@ impl ModelB {
         c_lim: i32,
         max_c_leaf: i32,
     ) -> Result<Self, AriError> {
-        let max_order_i = max_o + 1;
-        if !(0..8).contains(&max_order_i)
+        if !(-1..=6).contains(&max_o)
             || max_c < 0
-            || (max_order_i >= 2 && max_c == 0)
+            || (max_o >= 1 && max_c == 0)
             || c_lim <= 1
             || c_lim > 65535
         {
             return Err(AriError::InvalidModelBConfig);
         }
+        let max_order_i = max_o + 1;
 
         let max_context = max_c as usize;
         let max_order = max_order_i as usize;
@@ -4504,4 +4588,110 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn batch2_public_api_safety_hardening() {
+        // 1. FlatBNode handles nonzero even u8 values (e.g. 2, 4) identically to ModelB
+        let mut enc_flat = ArithmeticEncoder::new();
+        let mut enc_ref = ArithmeticEncoder::new();
+        let mut fb0 = FlatModelB0::new(255).unwrap();
+        let mut mb0 = ModelB::new(1, 0, 255, -1).unwrap();
+        for &b in &[2u8, 1, 4, 0, 254, 1, 0] {
+            fb0.encode(&mut enc_flat, b).unwrap();
+            mb0.encode(&mut enc_ref, i32::from(b)).unwrap();
+        }
+        let out_flat = enc_flat.finalize().unwrap();
+        let out_ref = enc_ref.finalize().unwrap();
+        assert_eq!(out_flat, out_ref);
+        let mut dec = ArithmeticDecoder::new(&out_flat).unwrap();
+        let mut dfb0 = FlatModelB0::new(255).unwrap();
+        for &expected in &[1u8, 1, 1, 0, 1, 1, 0] {
+            assert_eq!(dfb0.decode(&mut dec).unwrap(), expected);
+        }
+
+        // 2. FlatModelB2 guards c0 overflow cleanly (including wasm32 wrap values)
+        let mut fb2 = FlatModelB2::new(16, 255).unwrap();
+        let mut enc = ArithmeticEncoder::new();
+        assert!(fb2.encode_ctx(&mut enc, 0x1000_0000, 0, 1).is_err());
+        let mut dec2 = ArithmeticDecoder::new(&[0u8; 8]).unwrap();
+        assert!(fb2.decode_ctx(&mut dec2, 0x1000_0000, 0).is_err());
+
+        // 3. FlatModelS2 and ModelS reject invalid exclusion masks/counts without div-by-zero
+        let mut fs2 = FlatModelS2::new(8, 8, 255).unwrap();
+        assert!(fs2.encode_ctx2(&mut enc, 0, 0, 0, 0, 0).is_err());
+        assert!(fs2.encode_ctx2(&mut enc, 0, 0, 0, 99, 0).is_err());
+        assert!(fs2.encode_ctx2(&mut enc, 0, 0, 0xFF00, 8, 0).is_err());
+        assert!(fs2.decode_ctx2(&mut dec2, 0, 0, 0, 0).is_err());
+        assert!(fs2.decode_ctx2(&mut dec2, 0, 0, 0xFF, 0).is_err());
+
+        let mut ms_excl = ModelS::new(8, 8, 1, 255).unwrap();
+        ms_excl.set_exclusion_mask(u64::MAX, 0); // clamped to 0..8, sb0_count becomes 0
+        assert!(ms_excl.encode(&mut enc, 0).is_err());
+        assert!(ms_excl.decode(&mut dec2).is_err());
+
+        let mut ms_mismatch = ModelS::new(8, 8, 1, 255).unwrap();
+        ms_mismatch.set_exclusion_mask(0, 0); // sb0_count corrected to 8, encodes cleanly
+        assert!(ms_mismatch.encode(&mut enc, 0).is_ok());
+
+        // 4. ArithmeticDecoder::decode validates interval bounds & clears cstep
+        let mut dec_bounds = ArithmeticDecoder::new(&[0u8; 8]).unwrap();
+        dec_bounds.decode_count(2).unwrap();
+        assert!(dec_bounds
+            .decode(Symbol {
+                low_count: 0,
+                high_count: 4,
+                scale: 4,
+            })
+            .is_err());
+        assert!(dec_bounds
+            .decode(Symbol {
+                low_count: 0,
+                high_count: 3,
+                scale: 3,
+            })
+            .is_err());
+        dec_bounds.decode_count(2).unwrap();
+        dec_bounds
+            .decode(Symbol {
+                low_count: 0,
+                high_count: 1,
+                scale: 2,
+            })
+            .unwrap();
+        // Second decode without decode_count fails because cstep was cleared
+        assert!(dec_bounds
+            .decode(Symbol {
+                low_count: 0,
+                high_count: 1,
+                scale: 2,
+            })
+            .is_err());
+
+        // 5. ModelS::update_model rejects out-of-range symbols cleanly
+        let mut ms_upd = ModelS::new(16, 16, 1, 255).unwrap();
+        assert!(ms_upd.update_model(16).is_err());
+        assert!(ms_upd.update_model(64).is_err());
+
+        // 6. ModelS::new and ModelB::new reject max_o == i32::MAX without debug overflow
+        assert!(ModelS::new(16, 16, i32::MAX, 255).is_err());
+        assert!(ModelB::new(16, i32::MAX, 255, -1).is_err());
+
+        // 7. Continuing after normalize_slow_e3_refill UnexpectedEof preserves clow <= ccode <= chigh
+        let mut dec_eof = ArithmeticDecoder::new(&[]).unwrap();
+        let clow_init = CODER_LIMIT050 + 0x1000_0000;
+        let chigh_init = CODER_LIMIT075 + 0x0FFF_FFFF;
+        dec_eof.clow = clow_init;
+        dec_eof.chigh = chigh_init;
+        dec_eof.ccode = clow_init;
+        dec_eof.bits_left = 1;
+        dec_eof.bit_buf = 0;
+        dec_eof.eof_zero_bytes = 512;
+        assert_eq!(
+            dec_eof.normalize(clow_init, chigh_init),
+            Err(AriError::UnexpectedEof)
+        );
+        assert!(dec_eof.clow <= dec_eof.ccode && dec_eof.ccode <= dec_eof.chigh);
+        let _ = decode_equiprobable_bit(&mut dec_eof);
+    }
 }
+

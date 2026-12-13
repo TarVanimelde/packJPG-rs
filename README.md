@@ -153,7 +153,7 @@ Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **R
 
 | Implementation | `packjpg.wasm` (raw / gz / br) | `packjpg.js` (raw / gz / br) | Total Brotli |
 | --- | --- | --- | ---: |
-| Rust `wasm-bindgen` (`+simd128`, `wasm-opt -Os`) | 191,029 / 78,199 / 62,465 B | 8,017 / 2,015 / 1,800 B | 64,265 B |
+| Rust `wasm-bindgen` (`+simd128`, `wasm-opt -Os`) | 191,485 / 78,613 / 62,622 B | 8,017 / 2,015 / 1,800 B | 64,422 B |
 | Emscripten C++ (`-O3 -flto`) | 183,442 / 56,391 / 45,059 B | 8,959 / 3,238 / 2,924 B | 47,983 B |
 
 | Case | Rust C (ms) | Em C (ms) | Rust D (ms) | Em D (ms) | Rust Peak Heap | Em Peak Heap |

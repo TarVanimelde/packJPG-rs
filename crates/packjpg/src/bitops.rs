@@ -171,6 +171,17 @@ impl<'a> BitReader<'a> {
     #[inline(always)]
     pub fn consume_bits(&mut self, nbits: u32) {
         debug_assert!(self.bits_left >= nbits);
+        self.bit_buf = if nbits >= 64 {
+            0
+        } else {
+            self.bit_buf << nbits
+        };
+        self.bits_left = self.bits_left.saturating_sub(nbits);
+    }
+
+    #[inline(always)]
+    pub(crate) fn consume_bits_fast(&mut self, nbits: u32) {
+        debug_assert!(nbits < 64 && self.bits_left >= nbits);
         self.bit_buf <<= nbits;
         self.bits_left -= nbits;
     }
@@ -224,10 +235,18 @@ impl<'a> BitReader<'a> {
     #[cold]
     #[inline(never)]
     fn read_slow(&mut self, mut nbits: u32) -> u32 {
+        if self.eof() {
+            self.peof = self.peof.saturating_add(u64::from(nbits));
+            return 0;
+        }
         while nbits > 32 {
             let step = (nbits - 32).min(32);
             let _ = self.read(step as i32);
             nbits -= step;
+            if self.eof() {
+                self.peof = self.peof.saturating_add(u64::from(nbits));
+                return 0;
+            }
         }
 
         if self.bits_left < nbits {
@@ -351,6 +370,7 @@ pub struct BitWriter {
     bits_used: u8,
     max_bytes: usize,
     overflowed: bool,
+    oom: bool,
 }
 
 impl BitWriter {
@@ -363,18 +383,24 @@ impl BitWriter {
             bits_used: 0,
             max_bytes,
             overflowed: false,
+            oom: false,
         }
     }
 
     #[inline]
     pub fn try_reserve(&mut self, cap: usize) -> bool {
-        let cap = cap.min(self.max_bytes);
-        self.bytes.try_reserve(cap).is_ok()
+        let cap = cap.min(self.max_bytes.saturating_sub(self.bytes.len()));
+        self.bytes.try_reserve_exact(cap).is_ok()
     }
 
     #[inline(always)]
     pub fn overflowed(&self) -> bool {
         self.overflowed
+    }
+
+    #[inline(always)]
+    pub fn oom(&self) -> bool {
+        self.oom
     }
 
     #[inline(always)]
@@ -392,7 +418,10 @@ impl BitWriter {
         if self.bytes.capacity() - self.bytes.len() < 8 {
             let avail = self.max_bytes - self.bytes.len();
             let extra = self.bytes.capacity().max(256).min(avail).max(8);
-            if self.bytes.try_reserve(extra).is_err() {
+            if self.bytes.try_reserve_exact(extra).is_err()
+                && (extra <= 8 || self.bytes.try_reserve_exact(8).is_err())
+            {
+                self.oom = true;
                 self.overflowed = true;
                 return false;
             }
@@ -498,6 +527,9 @@ impl BitWriter {
 
     #[inline]
     pub fn pad(&mut self) -> bool {
+        if self.overflowed {
+            return false;
+        }
         if self.bits_used == 0 {
             return true;
         }
@@ -521,10 +553,16 @@ impl BitWriter {
             self.overflowed = true;
             return false;
         }
-        if self.bytes.capacity() - self.bytes.len() < nbytes && self.bytes.try_reserve(nbytes).is_err()
-        {
-            self.overflowed = true;
-            return false;
+        if self.bytes.capacity() - self.bytes.len() < nbytes {
+            let avail = self.max_bytes - self.bytes.len();
+            let extra = self.bytes.capacity().max(256).min(avail).max(nbytes);
+            if self.bytes.try_reserve_exact(extra).is_err()
+                && (extra <= nbytes || self.bytes.try_reserve_exact(nbytes).is_err())
+            {
+                self.oom = true;
+                self.overflowed = true;
+                return false;
+            }
         }
         self.bytes
             .extend_from_slice(&padded_word.to_be_bytes()[..nbytes]);
@@ -534,7 +572,7 @@ impl BitWriter {
     }
 
     pub fn into_bytes(mut self) -> Option<Vec<u8>> {
-        if !self.pad() {
+        if self.overflowed || !self.pad() {
             return None;
         }
         Some(self.bytes)
@@ -879,5 +917,46 @@ mod tests {
         assert!(bw_over.write_u32_clean(1, 1)); // defers until pad or overflow
         assert!(!bw_over.pad());
         assert!(bw_over.overflowed());
+    }
+
+    #[test]
+    fn bitwriter_overflow_and_bitreader_edge_hardening() {
+        // Non-8-aligned cap: push_u64 overflows while buffered bits < max_bytes
+        let mut bw = BitWriter::new(0, 4);
+        assert!(bw.write_u32(0x1122_3344, 32));
+        assert!(!bw.write_u32(0x5566_7788, 32));
+        assert!(bw.overflowed());
+        assert!(!bw.oom());
+        assert!(!bw.pad());
+        assert!(bw.into_bytes().is_none());
+
+        // 8-aligned cap with prior pad(): push_u64 overflows while bytes.len() + nbytes <= max_bytes
+        let mut bw2 = BitWriter::new(0, 16);
+        assert!(bw2.write_u32(0x112233, 24));
+        assert!(bw2.pad());
+        assert!(bw2.write_u32(0x1122_3344, 32));
+        assert!(bw2.write_u32(0x5566_7788, 32));
+        assert!(bw2.write_u32(0x99AA_BBCC, 32));
+        assert!(!bw2.write_u32(0xDDEE_FF00, 32));
+        assert!(bw2.overflowed());
+        assert!(!bw2.pad());
+        assert!(bw2.into_bytes().is_none());
+
+        // try_reserve clamps against remaining max_bytes headroom
+        let mut bw3 = BitWriter::new(0, 1024);
+        assert!(bw3.write_u32(0xDEAD_BEEF, 32));
+        assert!(bw3.try_reserve(1024));
+
+        // BitReader::consume_bits(64) clears bit_buf cleanly
+        let data = [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+        let mut br = BitReader::new(&data);
+        assert!(br.ensure_bits_25());
+        br.consume_bits(64);
+        assert_eq!(br.read(8), 0x00);
+
+        // BitReader::read_slow short-circuits past EOF in O(1)
+        let mut empty_br = BitReader::new(&[]);
+        assert_eq!(empty_br.read(i32::MAX), 0);
+        assert_eq!(empty_br.peof(), i32::MAX as u64);
     }
 }

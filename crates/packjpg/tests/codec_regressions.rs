@@ -714,3 +714,39 @@ fn pass3_pass4_and_convergence_regressions() {
     let tr260_rt = convert(&tr260_pjg, &permissive).expect("crst=260 permissive decompress");
     assert_eq!(tr260_rt.len(), make_trailing_rst_jpg(255).len());
 }
+
+#[test]
+fn convert_verified_discard_meta_and_custom_settings_regressions() {
+    use packjpg::{convert_verified, CodecOptions, CustomSettings, ErrorTolerance, Format};
+
+    let base = make_td0_ta1_jpeg(5);
+    let mut with_com = vec![0xFF, 0xD8, 0xFF, 0xFE, 0x00, 0x06, b'a', b'b', b'c', b'd'];
+    with_com.extend_from_slice(&base[2..]);
+
+    let dm_opts = CodecOptions {
+        discard_meta: true,
+        error_tolerance: ErrorTolerance::Strict,
+        custom_settings: None,
+    };
+    let res_c = convert_verified(&with_com, &dm_opts).expect("verified dm compress");
+    assert_eq!(res_c.format, Format::Jpg);
+
+    let full_pjg = convert(&with_com, &CodecOptions::default()).unwrap();
+    let res_d = convert_verified(&full_pjg, &dm_opts).expect("verified dm decompress");
+    assert_eq!(res_d.format, Format::Pjg);
+    assert_eq!(res_d.output, base);
+
+    let custom_opts = CodecOptions {
+        discard_meta: false,
+        error_tolerance: ErrorTolerance::Strict,
+        custom_settings: Some(CustomSettings {
+            nois_trs: [4, 6, 8, 10],
+            segm_cnt: [1, 15, 33, 49],
+        }),
+    };
+    let custom_pjg = convert(&base, &custom_opts).unwrap();
+    let res_custom_d =
+        convert_verified(&custom_pjg, &CodecOptions::default()).expect("verified custom decompress");
+    assert_eq!(res_custom_d.output, base);
+}
+

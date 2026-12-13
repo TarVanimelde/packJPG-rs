@@ -79,6 +79,27 @@ impl CodecError {
             Self::Warning { message, .. } | Self::Fatal { message, .. } => message,
         }
     }
+
+    #[inline]
+    pub fn with_stage_if_none(self, fallback: StageId) -> Self {
+        match self {
+            Self::Warning {
+                stage: StageId::None,
+                message,
+            } => Self::Warning {
+                stage: fallback,
+                message,
+            },
+            Self::Fatal {
+                stage: StageId::None,
+                message,
+            } => Self::Fatal {
+                stage: fallback,
+                message,
+            },
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for CodecError {

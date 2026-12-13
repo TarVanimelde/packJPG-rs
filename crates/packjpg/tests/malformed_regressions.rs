@@ -425,3 +425,107 @@ fn adversarial_jpeg_and_pjg_hardening() {
     let _ = convert(&jpg_out, &strict);
     let _ = convert(&jpg_out, &permissive);
 }
+
+#[test]
+fn batch1_custom_settings_stage_id_dqt_and_reuse_hardening() {
+    use packjpg::bitops::ByteReader;
+    use packjpg::context::{CoeffStorage, ImageGeometry, JpegBuffers, ScanParams};
+    use packjpg::error::WarningState;
+    use packjpg::jpeg_codec::read_jpeg;
+    use packjpg::pjg_codec::predict_dc;
+    use packjpg::{compress, convert, decompress, CodecOptions, CustomSettings, ErrorTolerance, StageId};
+
+    let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    jpg.extend(std::iter::repeat_n(16u8, 64));
+    jpg.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xC4, 0x00, 0x1F, 0x00,
+        0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+        0xFF, 0xC4, 0x00, 0x14, 0x10,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        0x1F, 0xFF, 0xD9,
+    ]);
+
+    // 1. CustomSettings validation rejects all invalid active and inactive slots
+    for (nois_trs, segm_cnt) in [
+        ([32, 6, 6, 6], [10, 10, 10, 10]),
+        ([30, 6, 6, 6], [10, 10, 10, 10]),
+        ([11, 6, 6, 6], [10, 10, 10, 10]),
+        ([6, 99, 6, 6], [10, 10, 10, 10]),
+        ([6, 6, 6, 6], [0, 10, 10, 10]),
+        ([6, 6, 6, 6], [50, 10, 10, 10]),
+        ([6, 6, 6, 6], [10, 0, 10, 10]),
+    ] {
+        let opts = CodecOptions {
+            custom_settings: Some(CustomSettings { nois_trs, segm_cnt }),
+            ..CodecOptions::default()
+        };
+        let err = compress(&jpg, &opts).unwrap_err();
+        assert_eq!(err.stage(), StageId::PackPjg);
+    }
+
+    // 2. Arithmetic failures inside unpack_pjg report StageId::UnpackPjg (not StageId::None)
+    let err = decompress(b"JS\x19\x80", &CodecOptions::default()).unwrap_err();
+    assert_eq!(err.stage(), StageId::UnpackPjg);
+
+    let mut trunc_64 = Vec::from(&b"JS\x19"[..]);
+    trunc_64.extend(std::iter::repeat_n(0xFFu8, 64));
+    let err2 = decompress(&trunc_64, &CodecOptions::default()).unwrap_err();
+    assert_eq!(err2.stage(), StageId::UnpackPjg);
+
+    // 3. Truncated DQT ending in a lone Pq/Tq byte fails early at StageId::ReadJpeg
+    let mut lone_dqt = jpg.clone();
+    lone_dqt.splice(2..2, [0xFF, 0xDB, 0x00, 0x03, 0x00]);
+    let err_dqt = convert(&lone_dqt, &CodecOptions::default()).unwrap_err();
+    assert_eq!(err_dqt.stage(), StageId::ReadJpeg);
+
+    let mut lone_dqt16 = jpg.clone();
+    lone_dqt16.splice(2..2, [0xFF, 0xDB, 0x00, 0x03, 0x10]);
+    let err_dqt16 = convert(&lone_dqt16, &CodecOptions::default()).unwrap_err();
+    assert_eq!(err_dqt16.stage(), StageId::ReadJpeg);
+
+    // 4. JpegBuffers::default() initializes padbit = -1 and read_jpeg resets stale buffers
+    let mut bufs = JpegBuffers::default();
+    assert_eq!(bufs.padbit, -1);
+    bufs.has_rst_err = true;
+    bufs.rst_err.push(7);
+    bufs.rstc = 3;
+    bufs.padbit = 0;
+
+    let mut reader = ByteReader::new(&jpg);
+    let mut geom = ImageGeometry::default();
+    let mut scan = ScanParams::default();
+    let mut coeffs = CoeffStorage::default();
+    let mut settings = packjpg::context::CodecSettings::from(&CodecOptions::default());
+    let mut warnings = WarningState::default();
+    let _ = reader.read_exact_slice(2);
+    read_jpeg(
+        &mut reader,
+        &mut bufs,
+        &mut geom,
+        &mut scan,
+        &mut coeffs,
+        &mut settings,
+        &mut warnings,
+    )
+    .unwrap();
+    assert!(!bufs.has_rst_err);
+    assert!(bufs.rst_err.is_empty());
+    assert_eq!(bufs.rstc, 0);
+    assert_eq!(bufs.padbit, -1);
+
+    // 5. predict_dc skips cleanly when bch == 0 without dividing by zero
+    let mut bad_geom = ImageGeometry {
+        cmpc: 1,
+        ..ImageGeometry::default()
+    };
+    bad_geom.cmpnfo[0].bc = 4;
+    bad_geom.cmpnfo[0].bch = 0;
+    let idct = packjpg::context::IdctTables::default();
+    predict_dc(&bad_geom, &idct, &mut coeffs);
+    assert_eq!(ErrorTolerance::Strict as u8, 1);
+}
+

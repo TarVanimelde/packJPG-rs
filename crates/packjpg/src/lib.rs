@@ -53,4 +53,7 @@ pub const VERSION: &str = "packJPG v2.5n";
 
 pub use context::{CodecOptions, CustomSettings};
 pub use error::{CodecError, ErrorTolerance, Format, StageId};
-pub use pipeline::{compress, convert, convert_with_details, decompress, probe_format, ConvertDetails};
+pub use pipeline::{
+    compress, convert, convert_verified, convert_with_details, decompress, probe_format,
+    ConvertDetails,
+};

@@ -6,8 +6,8 @@ use crate::context::{
 };
 use crate::error::{CodecError, ErrorTolerance, StageId, WarningState};
 use crate::math::{
-    b_short, bit_n_i16, bit_n_i32, devli, devli_nz, e_devli, e_envli, envli, jpg_vli_bitlen,
-    lbits_u8, rbits_u8,
+    b_short, bit_n_i16, bit_n_i32, devli_fast, devli_nz_fast, e_devli_fast, e_envli_fast,
+    envli_fast, jpg_vli_bitlen, lbits_u8, rbits_u8,
 };
 use crate::tables::{CONF_NTRS, CONF_SEGM, CONF_SETS};
 
@@ -156,7 +156,7 @@ pub fn jpg_next_huffcode(huffr: &mut BitReader<'_>, ctree: &HuffTree) -> i32 {
         let peek = peek as usize;
         let len = ctree.lut_len[peek];
         if len > 0 {
-            huffr.consume_bits(u32::from(len));
+            huffr.consume_bits_fast(u32::from(len));
             return i32::from(ctree.lut_sym[peek]);
         }
     }
@@ -400,7 +400,7 @@ fn jpg_encode_eobrun(
             return false;
         }
         let hc = s << 4;
-        let n = e_envli(s as u32, chunk) as u16;
+        let n = e_envli_fast(s as u32, chunk) as u16;
         let clen = u32::from(actbl.clen[hc]);
         let combined = (u32::from(actbl.cval[hc]) << (s as u32)) | u32::from(n);
         if !huffw.write_u32_clean(combined, clen + (s as u32)) {
@@ -485,14 +485,14 @@ fn jpg_decode_block_seq(
         let len = dctree.lut_len[peek];
         if len > 0 {
             let s = u32::from(dctree.lut_sym[peek]);
-            huffr.consume_bits(u32::from(len));
+            huffr.consume_bits_fast(u32::from(len));
             if s > 12 {
                 return -1;
             }
             if s == 0 {
                 0
             } else {
-                devli_nz(s, huffr.read_unchecked_nz(s))
+                devli_nz_fast(s, huffr.read_unchecked_nz(s))
             }
         } else {
             let hc = jpg_next_huffcode(huffr, dctree);
@@ -501,7 +501,7 @@ fn jpg_decode_block_seq(
             }
             let s = hc as u32;
             let n = huffr.read(s as i32);
-            devli(s, n)
+            devli_fast(s, n)
         }
     } else {
         let hc = jpg_next_huffcode(huffr, dctree);
@@ -510,7 +510,7 @@ fn jpg_decode_block_seq(
         }
         let s = hc as u32;
         let n = huffr.read(s as i32);
-        devli(s, n)
+        devli_fast(s, n)
     };
 
     let mut bpos = 1usize;
@@ -520,7 +520,7 @@ fn jpg_decode_block_seq(
             let len = actree.lut_len[peek];
             if len > 0 {
                 let hc_u8 = actree.lut_sym[peek];
-                huffr.consume_bits(u32::from(len));
+                huffr.consume_bits_fast(u32::from(len));
                 if hc_u8 == 0 {
                     eob = bpos as i32;
                     break;
@@ -533,7 +533,7 @@ fn jpg_decode_block_seq(
                     if bpos >= 64 {
                         return -1;
                     }
-                    block[bpos] = devli_nz(s, n);
+                    block[bpos] = devli_nz_fast(s, n);
                     bpos += 1;
                     continue;
                 } else if hc_u8 == 0xF0 {
@@ -560,7 +560,7 @@ fn jpg_decode_block_seq(
                 return -1;
             }
             bpos += z;
-            block[bpos] = devli(s, n);
+            block[bpos] = devli_fast(s, n);
             bpos += 1;
         } else if hc == 0 {
             eob = bpos as i32;
@@ -589,7 +589,7 @@ fn jpg_encode_block_seq(
     if dclen == 0 {
         return -1;
     }
-    let n = envli(s, dc_diff) as u16;
+    let n = envli_fast(s, dc_diff) as u16;
     let combined_dc = (u32::from(dctbl.cval[s as usize]) << s) | u32::from(n);
     if !huffw.write_u32_clean(combined_dc, dclen + s) {
         return -1;
@@ -609,7 +609,7 @@ fn jpg_encode_block_seq(
             if s > 11 {
                 return -1;
             }
-            let n = envli(s, i32::from(val)) as u16;
+            let n = envli_fast(s, i32::from(val)) as u16;
             let hc = (z << 4) + (s as usize);
             let aclen = u32::from(actbl.clen[hc]);
             if aclen == 0 {
@@ -642,7 +642,7 @@ fn jpg_decode_dc_prg_fs(huffr: &mut BitReader<'_>, dctree: &HuffTree) -> Option<
     }
     let s = hc as u32;
     let n = huffr.read(s as i32);
-    Some(devli(s, n))
+    Some(devli_fast(s, n))
 }
 
 #[inline]
@@ -655,7 +655,7 @@ fn jpg_encode_dc_prg_fs(huffw: &mut BitWriter, dctbl: &HuffCodes, dc_diff: i32) 
     if dclen == 0 {
         return false;
     }
-    let n = envli(s, dc_diff) as u16;
+    let n = envli_fast(s, dc_diff) as u16;
     let combined = (u32::from(dctbl.cval[s as usize]) << s) | u32::from(n);
     huffw.write_u32_clean(combined, dclen + s)
 }
@@ -677,7 +677,7 @@ fn jpg_decode_ac_prg_fs(
             let len = actree.lut_len[peek];
             if len > 0 {
                 let hc_u8 = actree.lut_sym[peek];
-                huffr.consume_bits(u32::from(len));
+                huffr.consume_bits_fast(u32::from(len));
                 let l = (hc_u8 >> 4) as usize;
                 let r = u32::from(hc_u8 & 0x0F);
                 if l == 15 || r > 0 {
@@ -687,7 +687,7 @@ fn jpg_decode_ac_prg_fs(
                     let val = if r == 0 {
                         0i16
                     } else {
-                        devli_nz(r, huffr.read_unchecked_nz(r))
+                        devli_nz_fast(r, huffr.read_unchecked_nz(r))
                     };
                     block[bpos..bpos + l].fill(0);
                     bpos += l;
@@ -698,7 +698,7 @@ fn jpg_decode_ac_prg_fs(
                     eob = bpos as i32;
                     let s = l as u32;
                     let n = if s == 0 { 0 } else { huffr.read_unchecked_nz(s) };
-                    *eobrun = e_devli(s, n);
+                    *eobrun = e_devli_fast(s, n);
                     break;
                 }
             }
@@ -723,13 +723,13 @@ fn jpg_decode_ac_prg_fs(
                 *slot = 0;
             }
             bpos += z;
-            block[bpos] = devli(r, n);
+            block[bpos] = devli_fast(r, n);
             bpos += 1;
         } else {
             eob = bpos as i32;
             let s = l as u32;
             let n = huffr.read(s as i32);
-            *eobrun = e_devli(s, n);
+            *eobrun = e_devli_fast(s, n);
             break;
         }
     }
@@ -762,7 +762,7 @@ fn jpg_encode_ac_prg_fs(
             if s > 11 {
                 return -1;
             }
-            let n = envli(s, i32::from(val)) as u16;
+            let n = envli_fast(s, i32::from(val)) as u16;
             let hc = (z << 4) + (s as usize);
             let aclen = u32::from(actbl.clen[hc]);
             if aclen == 0 {
@@ -847,7 +847,7 @@ fn jpg_decode_ac_prg_sa(
                 eob = bpos as i32;
                 let s = l as u32;
                 let n = huffr.read(s as i32);
-                *eobrun = e_devli(s, n);
+                *eobrun = e_devli_fast(s, n);
                 break;
             }
         }
@@ -1146,11 +1146,11 @@ pub fn jpg_parse_jfif(
                 if lval >= 2 || rval >= 4 {
                     break;
                 }
-                hpos += 1;
                 if lval == 0 {
-                    if hpos + 64 > len {
+                    if hpos + 65 > len {
                         break;
                     }
+                    hpos += 1;
                     for i in 0..64 {
                         let q = u16::from(segment[hpos + i]);
                         geom.qtables[rval][i] = q;
@@ -1163,9 +1163,10 @@ pub fn jpg_parse_jfif(
                     }
                     hpos += 64;
                 } else {
-                    if hpos + 128 > len {
+                    if hpos + 129 > len {
                         break;
                     }
+                    hpos += 1;
                     for i in 0..64 {
                         let q = b_short(segment[hpos + 2 * i], segment[hpos + 2 * i + 1]);
                         geom.qtables[rval][i] = q;
@@ -1398,7 +1399,8 @@ pub fn jpg_setup_imginfo(
     let mut sos_dc_cnt = 0usize;
 
     while hpos < hdrdata.len() {
-        let (seg_type, len) = read_header_segment(hdrdata, hpos)?;
+        let (seg_type, len) = read_header_segment(hdrdata, hpos)
+            .map_err(|e| e.with_stage_if_none(stage))?;
         if seg_type != 0xDA && seg_type != 0xC4 && seg_type != 0xDD {
             jpg_parse_jfif(
                 geom,
@@ -1572,11 +1574,15 @@ pub fn jpg_setup_imginfo(
     Ok(())
 }
 
-pub fn jpg_rebuild_header(hdrdata: &mut Vec<u8>) -> Result<(), CodecError> {
+pub fn jpg_rebuild_header_with_stage(
+    hdrdata: &mut Vec<u8>,
+    stage: StageId,
+) -> Result<(), CodecError> {
     let mut rebuilt = Vec::new();
     let mut hpos = 0usize;
     while hpos < hdrdata.len() {
-        let (seg_type, len) = read_header_segment(hdrdata, hpos)?;
+        let (seg_type, len) = read_header_segment(hdrdata, hpos)
+            .map_err(|e| e.with_stage_if_none(stage))?;
         if matches!(
             seg_type,
             0xDA | 0xC4 | 0xDB | 0xC0 | 0xC1 | 0xC2 | 0xDD
@@ -1592,6 +1598,10 @@ pub fn jpg_rebuild_header(hdrdata: &mut Vec<u8>) -> Result<(), CodecError> {
     Ok(())
 }
 
+pub fn jpg_rebuild_header(hdrdata: &mut Vec<u8>) -> Result<(), CodecError> {
+    jpg_rebuild_header_with_stage(hdrdata, StageId::None)
+}
+
 pub fn read_jpeg(
     reader: &mut ByteReader<'_>,
     bufs: &mut JpegBuffers,
@@ -1603,11 +1613,18 @@ pub fn read_jpeg(
 ) -> Result<(), CodecError> {
     let stage = StageId::ReadJpeg;
     let mut seg_type = 0x00u8;
-    let mut crst: u32;
+    let mut crst: usize;
     let mut cpos: u32;
 
     bufs.scnc = 0;
+    bufs.rstc = 0;
+    bufs.rst_err.clear();
+    bufs.has_rst_err = false;
+    bufs.padbit = -1;
     bufs.scnp.clear();
+    bufs.scnp
+        .try_reserve(1)
+        .map_err(|_| CodecError::OutOfMemory)?;
     bufs.scnp.push(0);
     bufs.rstp.clear();
     let mut rst_order_err = false;
@@ -1674,16 +1691,25 @@ pub fn read_jpeg(
                             .map_err(|_| CodecError::OutOfMemory)?;
                         huffw.push(0xFF);
                     } else if u32::from(next_b) == 0xD0 + (cpos % 8) {
+                        if bufs.rstp.len().saturating_add(scan_rst.len()) >= MAX_HUFF_BYTES {
+                            return Err(CodecError::fatal(
+                                stage,
+                                "coded image data exceeds maximum supported size",
+                            ));
+                        }
+                        scan_rst
+                            .try_reserve(1)
+                            .map_err(|_| CodecError::OutOfMemory)?;
                         let cur_written = huffw.len();
                         scan_rst.push(if cur_written > scan_start {
                             (cur_written - 1) as u32
                         } else {
                             LEADING_RST_SENTINEL
                         });
-                        cpos += 1;
+                        cpos = cpos.wrapping_add(1);
                         crst += 1;
                     } else {
-                        let trailing_rst = crst as usize;
+                        let trailing_rst = crst;
                         if trailing_rst <= scan_rst.len() {
                             scan_rst.truncate(scan_rst.len() - trailing_rst);
                         } else {
@@ -2866,6 +2892,9 @@ pub fn recode_jpeg(
             }
 
             if !huffw.pad() || huffw.overflowed() || huffw.num_bytes_written() > MAX_HUFF_BYTES {
+                if huffw.oom() {
+                    return Err(CodecError::OutOfMemory);
+                }
                 return Err(CodecError::fatal(
                     stage,
                     "coded image data exceeds maximum supported size",

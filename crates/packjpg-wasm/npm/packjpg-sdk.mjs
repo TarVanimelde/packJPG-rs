@@ -6,14 +6,35 @@ import initWasm, {
 	version as wasmVersion,
 } from './packjpg.js';
 
+function isArrayBuffer(value) {
+	return (
+		value instanceof ArrayBuffer ||
+		Object.prototype.toString.call(value) === '[object ArrayBuffer]'
+	);
+}
+
+function assertAttachedView(view) {
+	if (view.buffer?.detached) {
+		throw new TypeError('Input ArrayBuffer has been detached');
+	}
+	// ES2024 ValidateTypedArray / DataView.prototype.byteLength catches detached and shrunk-resizable OOB views.
+	if (typeof view.slice === 'function') {
+		view.slice(0, 0);
+	} else {
+		void view.byteLength;
+	}
+	return view;
+}
+
 function toUint8View(input) {
 	if (input instanceof Uint8Array) {
-		return input;
+		return assertAttachedView(input);
 	}
-	if (input instanceof ArrayBuffer) {
-		return new Uint8Array(input);
+	if (isArrayBuffer(input)) {
+		return assertAttachedView(new Uint8Array(input));
 	}
 	if (ArrayBuffer.isView(input)) {
+		assertAttachedView(input);
 		return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
 	}
 	throw new TypeError('Expected Uint8Array, ArrayBuffer, or ArrayBufferView');
@@ -21,34 +42,49 @@ function toUint8View(input) {
 
 function parseConvertOptions(options = {}) {
 	const discardMeta = Boolean(options?.discardMeta);
-	const errTol = options?.errTol === undefined ? 1 : Number(options.errTol);
-	if (!Number.isInteger(errTol) || (errTol !== 1 && errTol !== 2)) {
+	const errTol = options?.errTol === undefined ? 1 : options.errTol;
+	if (errTol !== 1 && errTol !== 2) {
 		throw new RangeError('options.errTol must be 1 or 2');
 	}
 	return { discardMeta, errTol };
 }
 
+function isNodeLocalTarget(target) {
+	if (target instanceof URL) {
+		return target.protocol === 'file:';
+	}
+	if (typeof target !== 'string') {
+		return false;
+	}
+	if (/^file:/i.test(target) || /^[a-zA-Z]:[\\/]/.test(target)) {
+		return true;
+	}
+	return !/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(target);
+}
+
 export async function initPackJPG(moduleOptions = {}) {
-	const scriptDir = new URL('./', import.meta.url).href;
 	let moduleOrPath = moduleOptions?.wasmBinary;
 
 	if (!moduleOrPath) {
+		let scriptDir = '';
+		try {
+			scriptDir = new URL('./', import.meta.url).href;
+		} catch {
+			scriptDir = '';
+		}
 		const target = moduleOptions?.locateFile
 			? moduleOptions.locateFile('packjpg.wasm', scriptDir)
 			: new URL('./packjpg.wasm', import.meta.url);
 
 		const isNode =
 			typeof process !== 'undefined' && Boolean(process.versions && process.versions.node);
-		const isHttpUrl =
-			typeof target === 'string' &&
-			(target.startsWith('http://') || target.startsWith('https://'));
 
-		if (isNode && !isHttpUrl) {
+		if (isNode && isNodeLocalTarget(target)) {
 			const { readFile } = await import('node:fs/promises');
 			const fsTarget =
 				target instanceof URL
 					? target
-					: target.startsWith('file://')
+					: /^file:/i.test(target)
 						? new URL(target)
 						: target;
 			moduleOrPath = await readFile(fsTarget);
