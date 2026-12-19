@@ -156,20 +156,9 @@ impl<'a> BitReader<'a> {
         self.try_peek_9_fast().unwrap_or(0)
     }
 
-    /// Advances the cursor by `nbits` assuming `has_fast_16()` and `1 <= nbits <= 16`.
+    #[cfg(test)]
     #[inline(always)]
-    pub fn consume_fast(&mut self, nbits: u32) {
-        debug_assert!(self.has_fast_16());
-        debug_assert!(nbits <= 16);
-        if self.bits_left < nbits {
-            self.refill();
-        }
-        self.bit_buf <<= nbits;
-        self.bits_left -= nbits;
-    }
-
-    #[inline(always)]
-    pub fn consume_bits(&mut self, nbits: u32) {
+    pub(crate) fn consume_bits(&mut self, nbits: u32) {
         debug_assert!(self.bits_left >= nbits);
         self.bit_buf = if nbits >= 64 {
             0
@@ -198,13 +187,13 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
-    pub fn peek_9_unchecked(&self) -> usize {
+    pub(crate) fn peek_9_unchecked(&self) -> usize {
         debug_assert!(self.bits_left >= 9);
         (self.bit_buf >> 55) as usize
     }
 
     #[inline(always)]
-    pub fn read_unchecked_nz(&mut self, n: u32) -> u32 {
+    pub(crate) fn read_unchecked_nz(&mut self, n: u32) -> u32 {
         debug_assert!((1..=16).contains(&n) && self.bits_left >= n);
         let val = (self.bit_buf >> (64 - n)) as u32;
         self.bit_buf <<= n;
@@ -436,9 +425,11 @@ impl BitWriter {
         if num_bits == 0 {
             return true;
         }
-        debug_assert!(num_bits <= 16);
+        if num_bits > 16 {
+            return false;
+        }
         let n = num_bits as u32;
-        let v = if n >= 16 {
+        let v = if n == 16 {
             u64::from(val)
         } else {
             u64::from(val) & ((1u64 << n) - 1)
@@ -471,8 +462,10 @@ impl BitWriter {
         if num_bits == 0 {
             return true;
         }
-        debug_assert!(num_bits <= 32);
-        let masked = if num_bits >= 32 {
+        if num_bits > 32 {
+            return false;
+        }
+        let masked = if num_bits == 32 {
             val
         } else {
             val & ((1u32 << num_bits) - 1)
@@ -481,7 +474,7 @@ impl BitWriter {
     }
 
     #[inline(always)]
-    pub fn write_u32_clean(&mut self, val: u32, num_bits: u32) -> bool {
+    pub(crate) fn write_u32_clean(&mut self, val: u32, num_bits: u32) -> bool {
         debug_assert!((1..=32).contains(&num_bits));
         debug_assert!(num_bits == 32 || val < (1u32 << num_bits));
         let v = u64::from(val);
@@ -958,5 +951,14 @@ mod tests {
         let mut empty_br = BitReader::new(&[]);
         assert_eq!(empty_br.read(i32::MAX), 0);
         assert_eq!(empty_br.peof(), i32::MAX as u64);
+
+        // BitWriter rejects out-of-range bit counts cleanly without panic or truncation
+        let mut bw4 = BitWriter::new(0, 64);
+        assert!(!bw4.write_u16(0xFFFF, 17));
+        assert!(!bw4.write_u16(0xFFFF, 1usize << 32));
+        assert!(!bw4.write_u32(0, 33));
+        assert!(!bw4.write_u32(0, 256));
+        assert!(bw4.pad());
+        assert_eq!(bw4.into_bytes(), Some(Vec::new()));
     }
 }

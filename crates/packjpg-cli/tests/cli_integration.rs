@@ -298,12 +298,18 @@ fn recursive_excludes_nested_out_and_rejects_collisions_and_long_names() {
     assert_eq!(conflict.status.code(), Some(1));
     assert_eq!(fs::read(mix.join("p.pjg")).unwrap(), pjg);
 
-    // 4. Long filename near NAME_MAX (240 chars) + large -j without panic
+    // 4. Long filename near NAME_MAX (240 chars) + max -j (64) without panic; >64 rejected
     let long_name = format!("{}.jpg", "a".repeat(235));
     let long_path = tmp.path().join(&long_name);
     fs::write(&long_path, &jpg).unwrap();
-    let long_out = Command::new(bin_path())
+    let over_cap = Command::new(bin_path())
         .args(["-j", "256"])
+        .arg(&long_path)
+        .output()
+        .unwrap();
+    assert_eq!(over_cap.status.code(), Some(2));
+    let long_out = Command::new(bin_path())
+        .args(["-j", "64"])
         .arg(&long_path)
         .output()
         .unwrap();
@@ -378,3 +384,70 @@ fn unix_symlinks_non_utf8_and_numeric_dir_under_j() {
     assert!(num_dir.join("pic.pjg").is_file());
 }
 
+#[cfg(unix)]
+#[test]
+fn overwrite_preserves_mode_quiet_prints_warnings_and_refuses_fifos() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("cli_audit_fixes");
+    let jpg = minimal_grayscale_jpeg();
+
+    // 1. -o preserves existing regular file permissions (0600)
+    let in_jpg = tmp.path().join("mode.jpg");
+    let out_pjg = tmp.path().join("mode.pjg");
+    fs::write(&in_jpg, &jpg).unwrap();
+    fs::write(&out_pjg, b"old").unwrap();
+    fs::set_permissions(&out_pjg, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mode_run = Command::new(bin_path())
+        .args(["-np", "-o"])
+        .arg(&in_jpg)
+        .output()
+        .unwrap();
+    assert!(
+        mode_run.status.success(),
+        "overwrite failed: {}",
+        String::from_utf8_lossy(&mode_run.stderr)
+    );
+    let actual_mode = fs::metadata(&out_pjg).unwrap().permissions().mode() & 0o777;
+    assert_eq!(actual_mode, 0o600, "expected mode 0600 preserved on -o");
+
+    // 2. -p -q / -v0 still emits warnings to stderr
+    let mut quirky = vec![0xFF, 0xD8, 0xFF, 0xF0, 0x00, 0x03, 0x41];
+    quirky.extend_from_slice(&jpg[2..]);
+    let q_jpg = tmp.path().join("quirky.jpg");
+    fs::write(&q_jpg, &quirky).unwrap();
+    let q_run = Command::new(bin_path())
+        .args(["-np", "-p", "-q", "-o"])
+        .arg(&q_jpg)
+        .output()
+        .unwrap();
+    assert!(q_run.status.success());
+    let q_stderr = String::from_utf8_lossy(&q_run.stderr);
+    assert!(
+        q_stderr.contains("warning:"),
+        "expected warning on stderr even under -q, got: {q_stderr:?}"
+    );
+    assert!(q_run.stdout.is_empty(), "expected no stdout progress under -q");
+
+    // 3. FIFO input and FIFO overwrite target are rejected immediately without hanging
+    let fifo_in = tmp.path().join("in.jpg");
+    let mk_in = Command::new("mkfifo").arg(&fifo_in).status();
+    if mk_in.is_ok_and(|s| s.success()) {
+        let fin_run = Command::new(bin_path()).arg(&fifo_in).output().unwrap();
+        assert!(!fin_run.status.success());
+        assert!(String::from_utf8_lossy(&fin_run.stderr).contains("non-regular"));
+
+        let target_in = tmp.path().join("fifo_out_src.jpg");
+        let target_fifo = tmp.path().join("fifo_out_src.pjg");
+        fs::write(&target_in, &jpg).unwrap();
+        assert!(Command::new("mkfifo").arg(&target_fifo).status().unwrap().success());
+        let fout_run = Command::new(bin_path())
+            .args(["-o"])
+            .arg(&target_in)
+            .output()
+            .unwrap();
+        assert!(!fout_run.status.success());
+        assert!(String::from_utf8_lossy(&fout_run.stderr).contains("non-regular"));
+    }
+}

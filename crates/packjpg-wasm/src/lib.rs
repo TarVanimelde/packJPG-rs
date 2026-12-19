@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use packjpg::{CodecOptions, ErrorTolerance, Format};
 use wasm_bindgen::prelude::*;
 

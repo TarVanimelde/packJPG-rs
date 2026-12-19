@@ -2,7 +2,7 @@ use crate::bitops::{BitReader, BitWriter, ByteReader};
 use crate::context::{
     read_header_segment, try_zeroed_vec, DecodeHuffTables, EncodeHuffTables, HuffCodes, HuffTree,
     ImageGeometry, JpegBuffers, JpegType, ScanParams, CoeffStorage, CodecSettings,
-    LEADING_RST_SENTINEL, MAX_HUFF_BYTES,
+    LEADING_RST_SENTINEL, MAX_HUFF_BYTES, MAX_RST_ENTRIES,
 };
 use crate::error::{CodecError, ErrorTolerance, StageId, WarningState};
 use crate::math::{
@@ -415,6 +415,7 @@ struct CrBitBuf {
     words: Vec<u32>,
     cur: u32,
     bits: u32,
+    oom: bool,
 }
 
 impl CrBitBuf {
@@ -425,6 +426,7 @@ impl CrBitBuf {
             words,
             cur: 0,
             bits: 0,
+            oom: false,
         }
     }
 
@@ -441,6 +443,7 @@ impl CrBitBuf {
             if self.words.len() == self.words.capacity() {
                 let grow = self.words.capacity().max(128);
                 if self.words.try_reserve(grow).is_err() {
+                    self.oom = true;
                     return false;
                 }
             }
@@ -1691,7 +1694,7 @@ pub fn read_jpeg(
                             .map_err(|_| CodecError::OutOfMemory)?;
                         huffw.push(0xFF);
                     } else if u32::from(next_b) == 0xD0 + (cpos % 8) {
-                        if bufs.rstp.len().saturating_add(scan_rst.len()) >= MAX_HUFF_BYTES {
+                        if bufs.rstp.len().saturating_add(scan_rst.len()) >= MAX_RST_ENTRIES {
                             return Err(CodecError::fatal(
                                 stage,
                                 "coded image data exceeds maximum supported size",
@@ -1824,7 +1827,7 @@ pub fn read_jpeg(
     }
 
     if rst_order_err {
-        warnings.record(stage, "false use of rst markers");
+        warnings.record_if_none(stage, "false use of rst markers");
     }
 
     let rem = reader.remaining();
@@ -2902,6 +2905,9 @@ pub fn recode_jpeg(
             }
 
             if sta == -1 {
+                if storw.oom {
+                    return Err(CodecError::OutOfMemory);
+                }
                 let unit = if scan.cs_cmpc > 1 { mcu } else { dpos };
                 return Err(CodecError::fatal(
                     stage,

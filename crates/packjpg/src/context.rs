@@ -8,6 +8,7 @@ pub const APP_NAME: &str = "packjpg";
 
 pub const LEADING_RST_SENTINEL: u32 = u32::MAX;
 pub const MAX_HUFF_BYTES: usize = 512 << 20;
+pub const MAX_RST_ENTRIES: usize = MAX_HUFF_BYTES / std::mem::size_of::<u32>();
 
 #[inline]
 pub fn try_zeroed_vec<T: Clone + Default>(len: usize) -> Result<Vec<T>, CodecError> {
@@ -365,6 +366,12 @@ pub fn read_header_segment(hdrdata: &[u8], hpos: usize) -> Result<(u8, usize), C
         return Err(CodecError::fatal(
             StageId::None,
             "unexpected end of header data",
+        ));
+    }
+    if hdrdata[hpos] != 0xFF {
+        return Err(CodecError::fatal(
+            StageId::None,
+            "invalid marker prefix in header data",
         ));
     }
     let seg_type = hdrdata[hpos + 1];

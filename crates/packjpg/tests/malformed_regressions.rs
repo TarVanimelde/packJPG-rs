@@ -529,3 +529,128 @@ fn batch1_custom_settings_stage_id_dqt_and_reuse_hardening() {
     assert_eq!(ErrorTolerance::Strict as u8, 1);
 }
 
+#[test]
+fn pjg_header_prefix_and_discard_meta_validation_regressions() {
+    use packjpg::bitops::ByteReader;
+    use packjpg::context::{CodecContext, CodecOptions};
+    use packjpg::error::WarningState;
+    use packjpg::jpeg_codec::{decode_jpeg, read_jpeg};
+    use packjpg::pjg_codec::{adapt_icos, check_range_and_build_zdst, pack_pjg, predict_dc};
+    use packjpg::decompress;
+
+    let mut base_jpg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    base_jpg.extend([16u8; 64]);
+    base_jpg.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        0x3F, 0xFF, 0xD9,
+    ]);
+    let build_with_hdr = |raw_hdr: &[u8]| -> Vec<u8> {
+        let mut ctx = CodecContext::new(&CodecOptions::default());
+        let mut warnings = WarningState::default();
+        let mut reader = ByteReader::new(&base_jpg[2..]);
+        read_jpeg(
+            &mut reader,
+            &mut ctx.bufs,
+            &mut ctx.geom,
+            &mut ctx.scan,
+            &mut ctx.coeffs,
+            &mut ctx.settings,
+            &mut warnings,
+        )
+        .unwrap();
+        decode_jpeg(
+            &mut ctx.bufs,
+            &mut ctx.geom,
+            &mut ctx.scan,
+            &mut ctx.coeffs,
+            ctx.settings.err_tol,
+            &mut warnings,
+        )
+        .unwrap();
+        check_range_and_build_zdst(&ctx.geom, &mut ctx.coeffs).unwrap();
+        adapt_icos(&ctx.geom, &mut ctx.idct);
+        predict_dc(&ctx.geom, &ctx.idct, &mut ctx.coeffs);
+        ctx.bufs.hdrdata = raw_hdr.to_vec();
+        let mut out = Vec::new();
+        pack_pjg(&mut ctx.bufs, &ctx.geom, &mut ctx.coeffs, &ctx.settings, &mut out).unwrap();
+        out
+    };
+
+    let strict = CodecOptions::default();
+    let dm = CodecOptions {
+        discard_meta: true,
+        ..CodecOptions::default()
+    };
+
+    // S2: Non-0xFF segment prefix in PJG header is rejected on decompress
+    // (encode directly to simulate a crafted stream bypassing pack_pjg)
+    let mut bad_prefix_hdr = base_jpg[2..base_jpg.len() - 3].to_vec();
+    bad_prefix_hdr[0] = 0x00;
+    let mut enc = packjpg::aricoder::ArithmeticEncoder::new();
+    let mut model = packjpg::aricoder::ModelS::new(257, 256, 1, 255).unwrap();
+    for &b in &bad_prefix_hdr {
+        model.encode(&mut enc, i32::from(b)).unwrap();
+        model.shift_context(i32::from(b)).unwrap();
+    }
+    model.encode(&mut enc, 256).unwrap();
+    let mut bad_prefix_pjg = vec![b'J', b'S', 25];
+    bad_prefix_pjg.extend(enc.finalize().unwrap());
+    let err = decompress(&bad_prefix_pjg, &strict).unwrap_err();
+    assert_eq!(err.message(), "invalid marker prefix in header data");
+
+    // S4: Forbidden SOF3 marker in PJG header is rejected even when discard_meta is enabled
+    let mut sof3_hdr = vec![0xFF, 0xC3, 0x00, 0x02];
+    sof3_hdr.extend_from_slice(&base_jpg[2..base_jpg.len() - 3]);
+    let sof3_pjg = build_with_hdr(&sof3_hdr);
+    assert!(decompress(&sof3_pjg, &strict).is_err());
+    assert!(decompress(&sof3_pjg, &dm).is_err());
+}
+
+#[test]
+fn read_jpeg_preserves_severe_rst_warning_over_rst_order_err() {
+    use packjpg::bitops::ByteReader;
+    use packjpg::context::{CodecContext, CodecOptions};
+    use packjpg::error::WarningState;
+    use packjpg::jpeg_codec::read_jpeg;
+
+    let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    jpg.extend([16u8; 64]);
+    jpg.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        // Leading RST0 triggers LEADING_RST_SENTINEL -> rst_order_err = true
+        0xFF, 0xD0,
+        // Scan byte prevents the leading RST0 from being stripped as trailing
+        0x3F,
+    ]);
+    // 256 trailing RST markers (>255) trigger "Severe false use of RST markers (256)"
+    for i in 0..256usize {
+        jpg.push(0xFF);
+        jpg.push(0xD0 + ((1 + i) % 8) as u8);
+    }
+    jpg.extend_from_slice(&[0xFF, 0xD9]);
+
+    let mut ctx = CodecContext::new(&CodecOptions::default());
+    let mut warnings = WarningState::default();
+    let mut reader = ByteReader::new(&jpg[2..]);
+    read_jpeg(
+        &mut reader,
+        &mut ctx.bufs,
+        &mut ctx.geom,
+        &mut ctx.scan,
+        &mut ctx.coeffs,
+        &mut ctx.settings,
+        &mut warnings,
+    )
+    .unwrap();
+    assert_eq!(
+        warnings.message.as_deref(),
+        Some("Severe false use of RST markers (256)")
+    );
+    assert_eq!(ctx.bufs.rst_err.first().copied(), Some(255));
+}

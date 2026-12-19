@@ -38,15 +38,51 @@
 //! # Ok::<(), packjpg::CodecError>(())
 //! ```
 
+#[cfg(feature = "internal")]
 pub mod aricoder;
+#[cfg(not(feature = "internal"))]
+#[allow(dead_code)]
+mod aricoder;
+#[cfg(feature = "internal")]
 pub mod bitops;
+#[cfg(not(feature = "internal"))]
+#[allow(dead_code)]
+mod bitops;
+#[cfg(feature = "internal")]
 pub mod context;
+#[cfg(not(feature = "internal"))]
+#[allow(dead_code)]
+mod context;
+#[cfg(feature = "internal")]
 pub mod error;
+#[cfg(not(feature = "internal"))]
+#[allow(dead_code)]
+mod error;
+#[cfg(feature = "internal")]
 pub mod jpeg_codec;
+#[cfg(not(feature = "internal"))]
+#[allow(dead_code)]
+mod jpeg_codec;
+#[cfg(feature = "internal")]
 pub mod math;
+#[cfg(not(feature = "internal"))]
+#[allow(dead_code)]
+mod math;
+#[cfg(feature = "internal")]
 pub mod pipeline;
+#[cfg(not(feature = "internal"))]
+#[allow(dead_code)]
+mod pipeline;
+#[cfg(feature = "internal")]
 pub mod pjg_codec;
+#[cfg(not(feature = "internal"))]
+#[allow(dead_code)]
+mod pjg_codec;
+#[cfg(feature = "internal")]
 pub mod tables;
+#[cfg(not(feature = "internal"))]
+#[allow(dead_code)]
+mod tables;
 
 /// Upstream packJPG format compatibility version string.
 pub const VERSION: &str = "packJPG v2.5n";

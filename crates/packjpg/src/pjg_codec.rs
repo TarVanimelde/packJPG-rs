@@ -2188,6 +2188,23 @@ fn unpack_pjg_inner(
 
     pjg_unoptimize_header(&mut bufs.hdrdata, stage)?;
     if settings.disc_meta {
+        let mut hpos = 0usize;
+        while hpos < bufs.hdrdata.len() {
+            let (seg_type, len) = read_header_segment(&bufs.hdrdata, hpos)
+                .map_err(|e| e.with_stage_if_none(stage))?;
+            if !matches!(seg_type, 0xDA | 0xC4 | 0xDB | 0xC0 | 0xC1 | 0xC2 | 0xDD) {
+                crate::jpeg_codec::jpg_parse_jfif(
+                    geom,
+                    scan,
+                    None,
+                    warnings,
+                    &bufs.hdrdata[hpos..hpos + len],
+                    true,
+                    stage,
+                )?;
+            }
+            hpos += len;
+        }
         jpg_rebuild_header_with_stage(&mut bufs.hdrdata, stage)?;
     }
     jpg_setup_imginfo(

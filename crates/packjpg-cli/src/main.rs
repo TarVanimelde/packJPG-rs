@@ -58,11 +58,13 @@ struct WorkItem {
     rel_path: PathBuf,
 }
 
+const MAX_JOBS: usize = 64;
+
 fn auto_parallelism() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .max(1)
+        .clamp(1, MAX_JOBS)
 }
 
 fn parse_jobs_value(raw: &str) -> Result<usize, String> {
@@ -72,6 +74,11 @@ fn parse_jobs_value(raw: &str) -> Result<usize, String> {
     let val: usize = raw
         .parse()
         .map_err(|_| format!("thread count out of range: '{raw}'"))?;
+    if val > MAX_JOBS {
+        return Err(format!(
+            "thread count '{raw}' exceeds maximum supported value ({MAX_JOBS})"
+        ));
+    }
     Ok(if val == 0 { auto_parallelism() } else { val })
 }
 
@@ -119,7 +126,12 @@ where
 
     while i < raw_args.len() {
         let arg = &raw_args[i];
-        if after_sep || !os_starts_with_dash(arg) || arg == OsStr::new("-") {
+        if !after_sep && arg == OsStr::new("-") {
+            return Err(
+                "stdin ('-') is not supported (pass -- - to process a file named '-')".to_string(),
+            );
+        }
+        if after_sep || !os_starts_with_dash(arg) {
             if arg.is_empty() {
                 return Err("empty input path".to_string());
             }
@@ -237,10 +249,10 @@ Options:\n\
   -d, --discard-meta    Discard non-essential JPEG metadata\n\
   -p, --permissive      Proceed on warnings (err_tol = 2)\n\
   -ver, --verify        Verify round-trip bit-exactness before committing output\n\
-  -o, --overwrite       Overwrite existing output files\n\
+  -o, --overwrite       Overwrite existing files (preserves mode; replaces symlinks)\n\
   -out, --out <dir>     Write output files into <dir> (also -out=<dir>, --out=<dir>)\n\
   -r, --recursive       Recursively process directories (.jpg/.jpeg/.pjg)\n\
-  -j, -j<N>, --jobs <N> Parallel worker threads (0 or bare -j = auto, default: 1)\n\
+  -j, -j<N>, --jobs <N> Parallel worker threads (0 or bare -j = auto, max 64, default: 1)\n\
   -v0, -v1, -v2         Verbosity level (default: 1)\n\
   -q, --quiet           Suppress progress output (same as -v0)\n\
   -np                   Compatibility no-op\n\
@@ -421,6 +433,9 @@ fn check_batch_conflicts(items: &[WorkItem], out_dir: Option<&Path>) -> Result<(
 
     let mut seen_outputs: HashMap<PathBuf, usize> = HashMap::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
+        if !fs::metadata(&item.input).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
         let mut hdr = [0u8; 2];
         let Ok(mut f) = File::open(&item.input) else {
             continue;
@@ -497,11 +512,29 @@ fn create_sibling_temp(target: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 fn write_output_atomic(target: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
-    if !overwrite && fs::symlink_metadata(target).is_ok() {
-        return Err(format!(
-            "output '{}' already exists (pass -o to overwrite)",
-            target.display()
-        ));
+    let mut existing_perms: Option<fs::Permissions> = None;
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if !overwrite {
+                return Err(format!(
+                    "output '{}' already exists (pass -o to overwrite)",
+                    target.display()
+                ));
+            }
+            if !meta.is_file() && !meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to overwrite non-regular file '{}'",
+                    target.display()
+                ));
+            }
+            if meta.is_file() {
+                existing_perms = Some(meta.permissions());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("failed to stat output '{}': {e}", target.display()));
+        }
     }
 
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -519,6 +552,9 @@ fn write_output_atomic(target: &Path, bytes: &[u8], overwrite: bool) -> Result<(
     let write_res = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         file.flush()?;
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)?;
+        }
         drop(file);
         if overwrite {
             fs::rename(&tmp_path, target)?;
@@ -564,6 +600,14 @@ fn write_output_atomic(target: &Path, bytes: &[u8], overwrite: bool) -> Result<(
 
 fn process_item(item: &WorkItem, cfg: &CliConfig, io_lock: &Mutex<()>) -> Result<(), String> {
     let t0 = Instant::now();
+    let in_meta = fs::metadata(&item.input)
+        .map_err(|e| format!("cannot access '{}': {e}", item.input.display()))?;
+    if !in_meta.is_file() {
+        return Err(format!(
+            "refusing to read non-regular input '{}'",
+            item.input.display()
+        ));
+    }
     let input_bytes = fs::read(&item.input)
         .map_err(|e| format!("failed to read '{}': {e}", item.input.display()))?;
 
@@ -606,33 +650,35 @@ fn process_item(item: &WorkItem, cfg: &CliConfig, io_lock: &Mutex<()>) -> Result
     write_output_atomic(&out_path, &details.output, cfg.overwrite)?;
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if cfg.verbosity >= 1 {
+    if details.warning.is_some() || cfg.verbosity >= 1 {
         let _guard = io_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let pct = if !input_bytes.is_empty() {
-            (details.output.len() as f64 / input_bytes.len() as f64) * 100.0
-        } else {
-            100.0
-        };
         if let Some(warn) = &details.warning {
             eprintln!("warning: '{}': {warn}", item.input.display());
         }
-        if cfg.verbosity >= 2 {
-            println!(
-                "{} -> {} ({} B -> {} B, {pct:.2}%, {elapsed_ms:.2} ms){}",
-                item.input.display(),
-                out_path.display(),
-                input_bytes.len(),
-                details.output.len(),
-                if cfg.verify { " [verified]" } else { "" }
-            );
-        } else {
-            println!(
-                "{} -> {} ({} B -> {} B, {pct:.2}%)",
-                item.input.display(),
-                out_path.display(),
-                input_bytes.len(),
-                details.output.len()
-            );
+        if cfg.verbosity >= 1 {
+            let pct = if !input_bytes.is_empty() {
+                (details.output.len() as f64 / input_bytes.len() as f64) * 100.0
+            } else {
+                100.0
+            };
+            if cfg.verbosity >= 2 {
+                println!(
+                    "{} -> {} ({} B -> {} B, {pct:.2}%, {elapsed_ms:.2} ms){}",
+                    item.input.display(),
+                    out_path.display(),
+                    input_bytes.len(),
+                    details.output.len(),
+                    if cfg.verify { " [verified]" } else { "" }
+                );
+            } else {
+                println!(
+                    "{} -> {} ({} B -> {} B, {pct:.2}%)",
+                    item.input.display(),
+                    out_path.display(),
+                    input_bytes.len(),
+                    details.output.len()
+                );
+            }
         }
     }
 
@@ -812,5 +858,12 @@ mod tests {
         assert!(parse_args(["-out="]).is_err());
         assert!(parse_args(["-out", ""]).is_err());
         assert!(parse_args(["--jobs", "abc", "a.jpg"]).is_err());
+        assert!(parse_args(["-j65", "a.jpg"]).is_err());
+        assert!(parse_args(["--jobs", "99999", "a.jpg"]).is_err());
+        assert!(parse_args(["-"]).is_err());
+        let Ok(ParseOutcome::Run(dash_cfg)) = parse_args(["--", "-"]) else {
+            panic!("expected -- - to parse as literal filename");
+        };
+        assert_eq!(dash_cfg.inputs, vec![PathBuf::from("-")]);
     }
 }

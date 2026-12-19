@@ -9,7 +9,7 @@ description = "Opt-in C++ reference oracle for differential verification and ben
 [dependencies]
 
 [dev-dependencies]
-packjpg = { path = "../packjpg" }
+packjpg = { path = "../packjpg", features = ["internal"] }
 base64 = "0.22"
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }

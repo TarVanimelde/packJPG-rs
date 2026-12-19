@@ -10,6 +10,10 @@ readme = "../../README.md"
 keywords = ["jpeg", "compression", "lossless", "packjpg", "codec"]
 categories = ["compression", "multimedia::images"]
 
+[features]
+default = []
+internal = []
+
 [dependencies]
 
 [dev-dependencies]
@@ -18,3 +22,11 @@ flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+[[test]]
+name = "codec_regressions"
+required-features = ["internal"]
+
+[[test]]
+name = "malformed_regressions"
+required-features = ["internal"]
