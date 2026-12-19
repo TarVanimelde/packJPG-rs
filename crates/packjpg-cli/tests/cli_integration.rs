@@ -451,3 +451,52 @@ fn overwrite_preserves_mode_quiet_prints_warnings_and_refuses_fifos() {
         assert!(String::from_utf8_lossy(&fout_run.stderr).contains("non-regular"));
     }
 }
+
+#[test]
+fn nonexist_dotdot_conflict_and_same_path_rejected() {
+    let tmp = TempDir::new("dotdot_conflict");
+    let jpg = minimal_grayscale_jpeg();
+    let in_dir = tmp.path().join("in1");
+    fs::create_dir_all(&in_dir).unwrap();
+    let a_jpg = in_dir.join("a.jpg");
+    let a_pjg = in_dir.join("a.pjg");
+    fs::write(&a_jpg, &jpg).unwrap();
+    let sentinel = b"JS\x19\x00\x00\x00";
+    fs::write(&a_pjg, sentinel).unwrap();
+
+    let tricky_out = tmp.path().join("nonexist").join("..").join("in1");
+    let run = Command::new(bin_path())
+        .args(["-o", "-out"])
+        .arg(&tricky_out)
+        .arg(&a_jpg)
+        .arg(&a_pjg)
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("conflict"),
+        "expected input/output conflict, got: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(!tmp.path().join("nonexist").exists());
+    assert_eq!(fs::read(&a_pjg).unwrap(), sentinel);
+
+    // Single-file same-path overwrite via nonexist/.. and symlink is also refused
+    #[cfg(unix)]
+    {
+        let s_jpg = in_dir.join("s.jpg");
+        let s_pjg = in_dir.join("s.pjg");
+        fs::write(&s_jpg, &jpg).unwrap();
+        std::os::unix::fs::symlink(&s_jpg, &s_pjg).unwrap();
+        let single = Command::new(bin_path())
+            .args(["-o", "-out"])
+            .arg(&tricky_out)
+            .arg(&s_jpg)
+            .output()
+            .unwrap();
+        assert_eq!(single.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&single.stderr).contains("refusing to overwrite input"));
+        assert!(!tmp.path().join("nonexist").exists());
+        assert!(fs::symlink_metadata(&s_pjg).unwrap().file_type().is_symlink());
+    }
+}

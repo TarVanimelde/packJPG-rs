@@ -383,18 +383,33 @@ fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
+    canonical_or_normalized(a) == canonical_or_normalized(b)
+}
+
+fn push_normalized_component(out: &mut PathBuf, comp: std::path::Component<'_>) {
+    use std::path::Component;
+    match comp {
+        Component::CurDir => {}
+        Component::ParentDir => {
+            if let Some(Component::Normal(_)) = out.components().next_back() {
+                out.pop();
+            } else if !matches!(
+                out.components().next_back(),
+                Some(Component::RootDir | Component::Prefix(_))
+            ) {
+                out.push(comp.as_os_str());
+            }
+        }
+        Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+            out.push(comp.as_os_str());
+        }
     }
 }
 
 fn lexical_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
-        if !matches!(comp, std::path::Component::CurDir) {
-            out.push(comp.as_os_str());
-        }
+        push_normalized_component(&mut out, comp);
     }
     if out.as_os_str().is_empty() {
         PathBuf::from(".")
@@ -407,19 +422,25 @@ fn canonical_or_normalized(path: &Path) -> PathBuf {
     if let Ok(c) = fs::canonicalize(path) {
         return c;
     }
-    let mut tail = Vec::new();
-    let mut cur = path;
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_os_string());
-        cur = match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        if let Ok(mut anc) = fs::canonicalize(cur) {
-            for part in tail.iter().rev() {
-                anc.push(part);
+    let comps: Vec<_> = path.components().collect();
+    for k in (1..=comps.len()).rev() {
+        let mut prefix = PathBuf::new();
+        for &c in &comps[..k] {
+            prefix.push(c.as_os_str());
+        }
+        if let Ok(mut resolved) = fs::canonicalize(&prefix) {
+            for &c in &comps[k..] {
+                push_normalized_component(&mut resolved, c);
             }
-            return anc;
+            return fs::canonicalize(&resolved).unwrap_or(resolved);
+        }
+    }
+    if path.is_relative() {
+        if let Ok(mut cwd) = std::env::current_dir() {
+            for c in comps {
+                push_normalized_component(&mut cwd, c);
+            }
+            return fs::canonicalize(&cwd).unwrap_or(cwd);
         }
     }
     lexical_clean(path)
@@ -472,7 +493,7 @@ fn check_batch_conflicts(items: &[WorkItem], out_dir: Option<&Path>) -> Result<(
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn create_sibling_temp(target: &Path) -> io::Result<(PathBuf, File)> {
+fn create_sibling_temp(target: &Path, restrictive_mode: bool) -> io::Result<(PathBuf, File)> {
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -495,11 +516,16 @@ fn create_sibling_temp(target: &Path) -> io::Result<(PathBuf, File)> {
     for _ in 0..64 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{stem}.packjpg.{pid}.{seq}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if restrictive_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = restrictive_mode;
+        match opts.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -546,7 +572,7 @@ fn write_output_atomic(target: &Path, bytes: &[u8], overwrite: bool) -> Result<(
         })?;
     }
 
-    let (tmp_path, mut file) = create_sibling_temp(target)
+    let (tmp_path, mut file) = create_sibling_temp(target, existing_perms.is_some())
         .map_err(|e| format!("failed to create temp file for '{}': {e}", target.display()))?;
 
     let write_res = (|| -> io::Result<()> {
@@ -613,9 +639,23 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Str
         ));
     }
     let file = File::open(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let open_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+    if !open_meta.is_file() {
+        return Err(format!("refusing to read non-regular input '{}'", path.display()));
+    }
+    if open_meta.len() > max_bytes {
+        return Err(format!(
+            "refusing to read '{}': size {} exceeds maximum supported limit ({max_bytes} bytes)",
+            path.display(),
+            open_meta.len()
+        ));
+    }
     let mut buf = Vec::new();
-    let cap_hint = usize::try_from(in_meta.len().min(16 * 1024 * 1024)).unwrap_or(0);
-    let _ = buf.try_reserve(cap_hint);
+    let cap_hint = usize::try_from(open_meta.len().min(16 * 1024 * 1024)).unwrap_or(0);
+    buf.try_reserve(cap_hint)
+        .map_err(|_| format!("out of memory reading '{}'", path.display()))?;
     let limit = max_bytes.saturating_add(1);
     file.take(limit)
         .read_to_end(&mut buf)

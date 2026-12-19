@@ -1900,6 +1900,15 @@ pub fn read_jpeg(
 
 pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecError> {
     let stage = StageId::MergeJpeg;
+    let min_out = 4usize
+        .saturating_add(bufs.hdrdata.len())
+        .saturating_add(bufs.grbgdata.len());
+    if min_out > MAX_MERGED_JPEG_BYTES {
+        return Err(CodecError::fatal(
+            stage,
+            "merged jpeg exceeds maximum supported size",
+        ));
+    }
     let mut emitted = 0usize;
     let check_emitted = |emitted: &mut usize, add: usize| -> Result<(), CodecError> {
         if add > MAX_MERGED_JPEG_BYTES.saturating_sub(*emitted) {
@@ -1917,7 +1926,7 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
         .saturating_add(bufs.huffdata.len())
         .saturating_add(bufs.grbgdata.len())
         .saturating_add(64)
-        .min(MAX_MERGED_JPEG_BYTES);
+        .min(64 << 20);
     out.try_reserve(est).map_err(|_| CodecError::OutOfMemory)?;
     check_emitted(&mut emitted, 2)?;
     out.extend_from_slice(&[0xFF, 0xD8]);

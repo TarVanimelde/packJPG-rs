@@ -1592,6 +1592,9 @@ impl ModelS {
     #[cold]
     #[inline(never)]
     fn encode_large(&mut self, enc: &mut ArithmeticEncoder, c: i32) -> Result<(), AriError> {
+        let saved_order = self.current_order;
+        let saved_sb0 = self.sb0_count;
+        let saved_sb = (saved_sb0 != self.max_symbol).then(|| self.scoreboard.clone());
         let res = (|| -> Result<(), AriError> {
             loop {
                 let (esc, sym) = self.convert_int_to_symbol(c)?;
@@ -1603,9 +1606,14 @@ impl ModelS {
             self.update_model(c)
         })();
         if res.is_err() {
-            self.current_order = self.max_order;
-            self.scoreboard.fill(0);
-            self.sb0_count = self.max_symbol;
+            self.current_order = saved_order;
+            if let Some(sb) = saved_sb {
+                self.scoreboard = sb;
+                self.sb0_count = saved_sb0;
+            } else {
+                self.scoreboard.fill(0);
+                self.sb0_count = self.max_symbol;
+            }
         }
         res
     }
@@ -1740,6 +1748,9 @@ impl ModelS {
     #[cold]
     #[inline(never)]
     fn decode_large(&mut self, dec: &mut ArithmeticDecoder<'_>) -> Result<u16, AriError> {
+        let saved_order = self.current_order;
+        let saved_sb0 = self.sb0_count;
+        let saved_sb = (saved_sb0 != self.max_symbol).then(|| self.scoreboard.clone());
         let res = (|| -> Result<u16, AriError> {
             let decoded = loop {
                 if self.current_order > self.max_order {
@@ -1781,9 +1792,14 @@ impl ModelS {
             Ok(decoded)
         })();
         if res.is_err() {
-            self.current_order = self.max_order;
-            self.scoreboard.fill(0);
-            self.sb0_count = self.max_symbol;
+            self.current_order = saved_order;
+            if let Some(sb) = saved_sb {
+                self.scoreboard = sb;
+                self.sb0_count = saved_sb0;
+            } else {
+                self.scoreboard.fill(0);
+                self.sb0_count = self.max_symbol;
+            }
         }
         res
     }
@@ -4794,6 +4810,30 @@ mod tests {
         assert_eq!(
             (ms_err2.current_order, ms_err2.sb_mask, ms_err2.sb0_count),
             saved2
+        );
+
+        // 11. D2: ModelS encode_large / decode_large preserve prior exclusion state on error
+        let mut ms_lg = ModelS::new(128, 8, 1, 255).unwrap();
+        let mut enc_lg = ArithmeticEncoder::new();
+        ms_lg.encode(&mut enc_lg, 5).unwrap();
+        ms_lg.shift_context(1).unwrap();
+        ms_lg.exclude_symbols(10);
+        let saved_lg = (ms_lg.current_order, ms_lg.sb0_count, ms_lg.scoreboard.clone());
+        assert_eq!(ms_lg.encode(&mut enc_lg, 20), Err(AriError::EncExcluded));
+        assert_eq!(
+            (ms_lg.current_order, ms_lg.sb0_count, ms_lg.scoreboard.clone()),
+            saved_lg
+        );
+        let mut dec_lg_eof = ArithmeticDecoder::new(&[]).unwrap();
+        dec_lg_eof.clow = 0;
+        dec_lg_eof.chigh = 0;
+        dec_lg_eof.ccode = 0;
+        dec_lg_eof.eof_zero_bytes = 512;
+        dec_lg_eof.eof_e12_bits = 40;
+        assert_eq!(ms_lg.decode(&mut dec_lg_eof), Err(AriError::UnexpectedEof));
+        assert_eq!(
+            (ms_lg.current_order, ms_lg.sb0_count, ms_lg.scoreboard.clone()),
+            saved_lg
         );
     }
 }
