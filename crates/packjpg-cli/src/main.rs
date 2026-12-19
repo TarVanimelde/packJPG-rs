@@ -88,25 +88,38 @@ fn os_starts_with_dash(s: &OsStr) -> bool {
         use std::os::unix::ffi::OsStrExt;
         s.as_bytes().starts_with(b"-")
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().next() == Some(u16::from(b'-'))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         s.to_str().is_some_and(|st| st.starts_with('-'))
     }
 }
 
-fn strip_os_prefix<'a>(s: &'a OsStr, prefix: &str) -> Option<&'a OsStr> {
+fn strip_os_prefix(s: &OsStr, prefix: &str) -> Option<OsString> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
         s.as_bytes()
             .strip_prefix(prefix.as_bytes())
-            .map(OsStr::from_bytes)
+            .map(|rest| OsStr::from_bytes(rest).to_os_string())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = s.encode_wide().collect();
+        let pref: Vec<u16> = prefix.encode_utf16().collect();
+        wide.strip_prefix(pref.as_slice())
+            .map(OsString::from_wide)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         s.to_str()
             .and_then(|st| st.strip_prefix(prefix))
-            .map(OsStr::new)
+            .map(OsString::from)
     }
 }
 
@@ -203,7 +216,7 @@ where
                     if let Some(next) = next_os.to_str() {
                         if !next.is_empty()
                             && next.bytes().all(|b| b.is_ascii_digit())
-                            && !Path::new(next_os).exists()
+                            && fs::symlink_metadata(next_os).is_err()
                         {
                             cfg.jobs = parse_jobs_value(next)?;
                             i += 1;
@@ -322,7 +335,7 @@ fn collect_work_items(
     recursive: bool,
     out_dir: Option<&Path>,
 ) -> Result<Vec<WorkItem>, String> {
-    let excluded_out_dir = out_dir.and_then(|d| fs::canonicalize(d).ok());
+    let excluded_out_dir = out_dir.map(canonical_or_normalized);
     let mut items = Vec::new();
     for path in inputs {
         let meta = fs::metadata(path)
@@ -363,13 +376,24 @@ fn replace_or_append_ext(path: &Path, target_format: Format) -> PathBuf {
     };
 
     if replace {
-        path.with_extension(target_ext)
-    } else {
-        let mut os = path.as_os_str().to_os_string();
-        os.push(".");
-        os.push(target_ext);
-        PathBuf::from(os)
+        // Rust's Path::with_extension maps "..jpg" / "..jpeg" / "..pjg" to parent dir "..".
+        if path.file_stem() == Some(OsStr::new(".")) {
+            let mut name = OsString::from("..");
+            name.push(target_ext);
+            return match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+                _ => PathBuf::from(name),
+            };
+        }
+        let candidate = path.with_extension(target_ext);
+        if candidate.file_name().is_some() {
+            return candidate;
+        }
     }
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".");
+    os.push(target_ext);
+    PathBuf::from(os)
 }
 
 fn resolve_output_path(item: &WorkItem, out_dir: Option<&Path>, src_format: Format) -> PathBuf {
@@ -379,11 +403,22 @@ fn resolve_output_path(item: &WorkItem, out_dir: Option<&Path>, src_format: Form
     }
 }
 
+fn conflict_key(path: &Path) -> PathBuf {
+    let norm = canonical_or_normalized(path);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        if let Some(s) = norm.to_str() {
+            return PathBuf::from(s.to_lowercase());
+        }
+    }
+    norm
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    canonical_or_normalized(a) == canonical_or_normalized(b)
+    conflict_key(a) == conflict_key(b)
 }
 
 fn push_normalized_component(out: &mut PathBuf, comp: std::path::Component<'_>) {
@@ -449,7 +484,7 @@ fn canonical_or_normalized(path: &Path) -> PathBuf {
 fn check_batch_conflicts(items: &[WorkItem], out_dir: Option<&Path>) -> Result<(), String> {
     let mut input_keys: HashMap<PathBuf, usize> = HashMap::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        input_keys.entry(canonical_or_normalized(&item.input)).or_insert(idx);
+        input_keys.entry(conflict_key(&item.input)).or_insert(idx);
     }
 
     let mut seen_outputs: HashMap<PathBuf, usize> = HashMap::with_capacity(items.len());
@@ -461,6 +496,9 @@ fn check_batch_conflicts(items: &[WorkItem], out_dir: Option<&Path>) -> Result<(
         let Ok(mut f) = File::open(&item.input) else {
             continue;
         };
+        if !f.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
         if f.read_exact(&mut hdr).is_err() {
             continue;
         }
@@ -469,7 +507,7 @@ fn check_batch_conflicts(items: &[WorkItem], out_dir: Option<&Path>) -> Result<(
             continue;
         }
         let out_path = resolve_output_path(item, out_dir, fmt);
-        let out_key = canonical_or_normalized(&out_path);
+        let out_key = conflict_key(&out_path);
         if let Some(prev_idx) = seen_outputs.insert(out_key.clone(), idx) {
             return Err(format!(
                 "output collision: '{}' and '{}' both resolve to '{}'",
@@ -537,7 +575,37 @@ fn create_sibling_temp(target: &Path, restrictive_mode: bool) -> io::Result<(Pat
     ))
 }
 
+fn write_stdout(text: &str) {
+    let _ = io::stdout().lock().write_all(text.as_bytes());
+}
+
+fn write_stdout_line(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+}
+
+fn write_stderr_line(line: &str) {
+    let mut err = io::stderr().lock();
+    let _ = writeln!(err, "{line}");
+}
+
 fn write_output_atomic(target: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
+    // Normalize parents containing '..' without following a leaf symlink so create_dir_all
+    // does not create spurious sibling directories (e.g. nonexist/../out -> out).
+    let norm_target: PathBuf;
+    let target = match (target.parent(), target.file_name()) {
+        (Some(parent), Some(name))
+            if !parent.as_os_str().is_empty()
+                && parent
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)) =>
+        {
+            norm_target = canonical_or_normalized(parent).join(name);
+            &norm_target
+        }
+        _ => target,
+    };
+
     let mut existing_perms: Option<fs::Permissions> = None;
     match fs::symlink_metadata(target) {
         Ok(meta) => {
@@ -554,7 +622,16 @@ fn write_output_atomic(target: &Path, bytes: &[u8], overwrite: bool) -> Result<(
                 ));
             }
             if meta.is_file() {
-                existing_perms = Some(meta.permissions());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    existing_perms =
+                        Some(fs::Permissions::from_mode(meta.permissions().mode() & 0o777));
+                }
+                #[cfg(not(unix))]
+                {
+                    existing_perms = Some(meta.permissions());
+                }
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -578,12 +655,27 @@ fn write_output_atomic(target: &Path, bytes: &[u8], overwrite: bool) -> Result<(
     let write_res = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         file.flush()?;
-        if let Some(perms) = existing_perms {
-            file.set_permissions(perms)?;
+        if let Some(perms) = existing_perms.as_ref() {
+            file.set_permissions(perms.clone())?;
         }
         drop(file);
         if overwrite {
-            fs::rename(&tmp_path, target)?;
+            #[cfg(windows)]
+            let cleared_target_ro = if existing_perms.as_ref().is_some_and(|p| p.readonly()) {
+                let mut writable = existing_perms.as_ref().unwrap().clone();
+                writable.set_readonly(false);
+                fs::set_permissions(target, writable).is_ok()
+            } else {
+                false
+            };
+            let rename_res = fs::rename(&tmp_path, target);
+            #[cfg(windows)]
+            if rename_res.is_err() && cleared_target_ro {
+                if let Some(perms) = existing_perms.as_ref() {
+                    let _ = fs::set_permissions(target, perms.clone());
+                }
+            }
+            rename_res?;
         } else {
             match fs::hard_link(&tmp_path, target) {
                 Ok(()) => {
@@ -599,14 +691,18 @@ fn write_output_atomic(target: &Path, bytes: &[u8], overwrite: bool) -> Result<(
                     ));
                 }
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                    if fs::symlink_metadata(target).is_ok() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!(
-                                "output '{}' appeared concurrently (pass -o to overwrite)",
-                                target.display()
-                            ),
-                        ));
+                    match fs::symlink_metadata(target) {
+                        Ok(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!(
+                                    "output '{}' appeared concurrently (pass -o to overwrite)",
+                                    target.display()
+                                ),
+                            ));
+                        }
+                        Err(stat_err) if stat_err.kind() == io::ErrorKind::NotFound => {}
+                        Err(stat_err) => return Err(stat_err),
                     }
                     fs::rename(&tmp_path, target)?;
                 }
@@ -638,7 +734,7 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Str
             in_meta.len()
         ));
     }
-    let file = File::open(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     let open_meta = file
         .metadata()
         .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
@@ -656,15 +752,24 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Str
     let cap_hint = usize::try_from(open_meta.len().min(16 * 1024 * 1024)).unwrap_or(0);
     buf.try_reserve(cap_hint)
         .map_err(|_| format!("out of memory reading '{}'", path.display()))?;
-    let limit = max_bytes.saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(format!(
-            "refusing to read '{}': file grew past maximum supported limit ({max_bytes} bytes)",
-            path.display()
-        ));
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("failed to read '{}': {e}", path.display())),
+        };
+        let new_len = (buf.len() as u64).saturating_add(n as u64);
+        if new_len > max_bytes {
+            return Err(format!(
+                "refusing to read '{}': file grew past maximum supported limit ({max_bytes} bytes)",
+                path.display()
+            ));
+        }
+        buf.try_reserve(n)
+            .map_err(|_| format!("out of memory reading '{}'", path.display()))?;
+        buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)
 }
@@ -715,7 +820,7 @@ fn process_item(item: &WorkItem, cfg: &CliConfig, io_lock: &Mutex<()>) -> Result
     if details.warning.is_some() || cfg.verbosity >= 1 {
         let _guard = io_lock.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(warn) = &details.warning {
-            eprintln!("warning: '{}': {warn}", item.input.display());
+            write_stderr_line(&format!("warning: '{}': {warn}", item.input.display()));
         }
         if cfg.verbosity >= 1 {
             let pct = if !input_bytes.is_empty() {
@@ -724,22 +829,22 @@ fn process_item(item: &WorkItem, cfg: &CliConfig, io_lock: &Mutex<()>) -> Result
                 100.0
             };
             if cfg.verbosity >= 2 {
-                println!(
+                write_stdout_line(&format!(
                     "{} -> {} ({} B -> {} B, {pct:.2}%, {elapsed_ms:.2} ms){}",
                     item.input.display(),
                     out_path.display(),
                     input_bytes.len(),
                     details.output.len(),
                     if cfg.verify { " [verified]" } else { "" }
-                );
+                ));
             } else {
-                println!(
+                write_stdout_line(&format!(
                     "{} -> {} ({} B -> {} B, {pct:.2}%)",
                     item.input.display(),
                     out_path.display(),
                     input_bytes.len(),
                     details.output.len()
-                );
+                ));
             }
         }
     }
@@ -754,16 +859,16 @@ where
 {
     let cfg = match parse_args(args) {
         Ok(ParseOutcome::Help) => {
-            print!("{}", help_text(program));
+            write_stdout(&help_text(program));
             return ExitCode::SUCCESS;
         }
         Ok(ParseOutcome::Version) => {
-            println!("{} (packjpg-rs {PKG_VERSION})", packjpg::VERSION);
+            write_stdout_line(&format!("{} (packjpg-rs {PKG_VERSION})", packjpg::VERSION));
             return ExitCode::SUCCESS;
         }
         Ok(ParseOutcome::Run(cfg)) => cfg,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            write_stderr_line(&format!("error: {msg}"));
             return ExitCode::from(2);
         }
     };
@@ -771,18 +876,18 @@ where
     let items = match collect_work_items(&cfg.inputs, cfg.recursive, cfg.out_dir.as_deref()) {
         Ok(items) => items,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            write_stderr_line(&format!("error: {msg}"));
             return ExitCode::from(1);
         }
     };
 
     if items.is_empty() {
-        eprintln!("error: no supported image files found");
+        write_stderr_line("error: no supported image files found");
         return ExitCode::from(1);
     }
 
     if let Err(msg) = check_batch_conflicts(&items, cfg.out_dir.as_deref()) {
-        eprintln!("error: {msg}");
+        write_stderr_line(&format!("error: {msg}"));
         return ExitCode::from(1);
     }
 
@@ -799,7 +904,7 @@ where
         if let Err(msg) = process_item(item, &cfg, &io_lock) {
             err_count.fetch_add(1, Ordering::Relaxed);
             let _guard = io_lock.lock().unwrap_or_else(|p| p.into_inner());
-            eprintln!("error: {msg}");
+            write_stderr_line(&format!("error: {msg}"));
         }
     };
 
@@ -910,6 +1015,22 @@ mod tests {
         assert_eq!(
             replace_or_append_ext(Path::new("dir/raw.dat"), Format::Pjg),
             PathBuf::from("dir/raw.dat.jpg")
+        );
+        assert_eq!(
+            replace_or_append_ext(Path::new("..jpg"), Format::Jpg),
+            PathBuf::from("..pjg")
+        );
+        assert_eq!(
+            replace_or_append_ext(Path::new("dir/..jpeg"), Format::Jpg),
+            PathBuf::from("dir/..pjg")
+        );
+        assert_eq!(
+            replace_or_append_ext(Path::new("dir/..pjg"), Format::Pjg),
+            PathBuf::from("dir/..jpg")
+        );
+        assert_eq!(
+            replace_or_append_ext(Path::new(".jpg"), Format::Jpg),
+            PathBuf::from(".jpg.pjg")
         );
     }
 

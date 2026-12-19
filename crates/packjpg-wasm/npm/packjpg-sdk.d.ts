@@ -10,15 +10,15 @@ export interface ConvertOptions {
 }
 
 export interface PackJPGModuleOptions {
-	locateFile?: (path: string, scriptDirectory: string) => string;
-	wasmBinary?: Uint8Array | ArrayBuffer;
+	locateFile?: (path: string, scriptDirectory: string) => string | URL;
+	wasmBinary?: Uint8Array | ArrayBuffer | ArrayBufferView;
 	[key: string]: unknown;
 }
 
 export interface PackJPGInstance {
 	/** Returns the library version string (e.g. `"packJPG v2.5n"`). */
 	version(): string;
-	/** Inspects the 2-byte header magic without allocating Wasm memory. */
+	/** Inspects the 2-byte header magic (allocates only the short returned format string in Wasm memory). */
 	probeFormat(input: BinaryInput): PackJPGFormat;
 	/** Auto-detects `.jpg` vs `.pjg` from magic bytes and converts in memory. */
 	convert(input: BinaryInput, options?: ConvertOptions): Uint8Array;

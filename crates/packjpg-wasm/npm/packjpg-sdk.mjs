@@ -6,36 +6,98 @@ import initWasm, {
 	version as wasmVersion,
 } from './packjpg.js';
 
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
+	ArrayBuffer.prototype,
+	'byteLength',
+)?.get;
+const arrayBufferDetached = Object.getOwnPropertyDescriptor(
+	ArrayBuffer.prototype,
+	'detached',
+)?.get;
+const dataViewProto = DataView.prototype;
+const dataViewBuffer = Object.getOwnPropertyDescriptor(dataViewProto, 'buffer')?.get;
+const dataViewByteOffset = Object.getOwnPropertyDescriptor(dataViewProto, 'byteOffset')?.get;
+const dataViewByteLength = Object.getOwnPropertyDescriptor(dataViewProto, 'byteLength')?.get;
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayBuffer = Object.getOwnPropertyDescriptor(typedArrayProto, 'buffer')?.get;
+const typedArrayByteOffset = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteOffset')?.get;
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteLength')?.get;
+const typedArraySlice = Uint8Array.prototype.slice;
+
 function isArrayBuffer(value) {
-	return (
-		value instanceof ArrayBuffer ||
-		Object.prototype.toString.call(value) === '[object ArrayBuffer]'
-	);
+	if (!arrayBufferByteLength || typeof value !== 'object' || value === null) {
+		return false;
+	}
+	try {
+		arrayBufferByteLength.call(value);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
-function assertAttachedView(view) {
-	if (view.buffer?.detached) {
+function isDataView(value) {
+	if (!dataViewBuffer || typeof value !== 'object' || value === null) {
+		return false;
+	}
+	try {
+		dataViewBuffer.call(value);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function isTypedArray(value) {
+	if (!typedArrayBuffer || typeof value !== 'object' || value === null) {
+		return false;
+	}
+	try {
+		typedArrayBuffer.call(value);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function assertAttachedArrayBuffer(buf) {
+	if (isArrayBuffer(buf) && arrayBufferDetached?.call(buf)) {
 		throw new TypeError('Input ArrayBuffer has been detached');
 	}
-	// ES2024 ValidateTypedArray / DataView.prototype.byteLength catches detached and shrunk-resizable OOB views.
-	if (typeof view.slice === 'function') {
-		view.slice(0, 0);
-	} else {
-		void view.byteLength;
-	}
+}
+
+function assertAttachedTypedArray(view) {
+	const buf = typedArrayBuffer.call(view);
+	assertAttachedArrayBuffer(buf);
+	// ES2024 %TypedArray%.prototype.slice runs ValidateTypedArray, catching detached and shrunk-RAB OOB views
+	// even on Node.js Buffer (whose slice() does not copy) or subclasses overriding slice().
+	typedArraySlice.call(view, 0, 0);
 	return view;
 }
 
 function toUint8View(input) {
-	if (input instanceof Uint8Array) {
-		return assertAttachedView(input);
-	}
 	if (isArrayBuffer(input)) {
-		return assertAttachedView(new Uint8Array(input));
+		assertAttachedArrayBuffer(input);
+		return new Uint8Array(input);
 	}
-	if (ArrayBuffer.isView(input)) {
-		assertAttachedView(input);
-		return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+	if (isTypedArray(input)) {
+		assertAttachedTypedArray(input);
+		if (Object.getPrototypeOf(input) === Uint8Array.prototype) {
+			return input;
+		}
+		return new Uint8Array(
+			typedArrayBuffer.call(input),
+			typedArrayByteOffset.call(input),
+			typedArrayByteLength.call(input),
+		);
+	}
+	if (isDataView(input)) {
+		const buf = dataViewBuffer.call(input);
+		assertAttachedArrayBuffer(buf);
+		// DataView.prototype.byteLength catches detached and shrunk-RAB OOB views.
+		const len = dataViewByteLength.call(input);
+		const off = dataViewByteOffset.call(input);
+		return new Uint8Array(buf, off, len);
 	}
 	throw new TypeError('Expected Uint8Array, ArrayBuffer, or ArrayBufferView');
 }
@@ -58,6 +120,9 @@ function isNodeLocalTarget(target) {
 		return target.protocol === 'file:';
 	}
 	if (typeof target !== 'string') {
+		return false;
+	}
+	if (target.startsWith('//')) {
 		return false;
 	}
 	if (/^file:/i.test(target) || /^[a-zA-Z]:[\\/]/.test(target)) {
@@ -103,7 +168,13 @@ export async function initPackJPG(moduleOptions = {}) {
 		const bytes = toUint8View(input);
 		const wasmBuf = mod?.memory?.buffer;
 		// copy_input may trigger memory.grow before Uint8Array.set reads from input.
-		return wasmBuf && bytes.buffer === wasmBuf ? bytes.slice() : bytes;
+		// Copy into a brand-new Uint8Array so Buffer/subclass slice() or Symbol.species cannot alias wasm memory.
+		if (wasmBuf && typedArrayBuffer.call(bytes) === wasmBuf) {
+			const copy = new Uint8Array(typedArrayByteLength.call(bytes));
+			copy.set(bytes);
+			return copy;
+		}
+		return bytes;
 	}
 
 	function version() {
@@ -112,7 +183,13 @@ export async function initPackJPG(moduleOptions = {}) {
 
 	function probeFormat(input) {
 		const bytes = toUint8View(input);
-		return wasmProbeFormat(bytes.subarray(0, 2));
+		return wasmProbeFormat(
+			new Uint8Array(
+				typedArrayBuffer.call(bytes),
+				typedArrayByteOffset.call(bytes),
+				Math.min(2, typedArrayByteLength.call(bytes)),
+			),
+		);
 	}
 
 	function convert(input, options = {}) {

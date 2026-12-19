@@ -20,7 +20,7 @@ pub const fn jpg_valid_sos_length(len: usize, ns: usize) -> bool {
 
 #[inline]
 pub fn jpg_parse_dht_counts(clen: &[u8]) -> Option<usize> {
-    if clen.len() < 16 || clen[0] > 2 {
+    if clen.len() < 16 || clen[0] > 1 {
         return None;
     }
     let mut total = 0i32;
@@ -29,7 +29,7 @@ pub fn jpg_parse_dht_counts(clen: &[u8]) -> Option<usize> {
         let cnt = i32::from(cnt_u8);
         total += cnt;
         kraft = (kraft << 1) + cnt;
-        if kraft > (1i32 << (i + 1)) {
+        if kraft >= (1i32 << (i + 1)) {
             return None;
         }
     }
@@ -37,6 +37,17 @@ pub fn jpg_parse_dht_counts(clen: &[u8]) -> Option<usize> {
         return None;
     }
     Some(total as usize)
+}
+
+#[inline(never)]
+fn eob_greedy_chunk(eob_mask: u16, run: i32) -> i32 {
+    let top_s = (31 - (run as u32).leading_zeros()).min(14);
+    let avail = eob_mask & ((2u16 << top_s) - 1);
+    if avail == 0 {
+        return 0;
+    }
+    let s = 15 - avail.leading_zeros();
+    run.min((2i32 << s) - 1)
 }
 
 pub enum HuffBuildTarget<'a> {
@@ -47,10 +58,20 @@ pub enum HuffBuildTarget<'a> {
 pub fn jpg_build_huffcodes(
     clen: &[u8],
     cval: &[u8],
+    hc: Option<&mut HuffCodes>,
+    ht: Option<&mut HuffTree>,
+    out_max_eobrun: Option<&mut u16>,
+) {
+    let _ = jpg_build_huffcodes_with_mask(clen, cval, hc, ht, out_max_eobrun);
+}
+
+fn jpg_build_huffcodes_with_mask(
+    clen: &[u8],
+    cval: &[u8],
     mut hc: Option<&mut HuffCodes>,
     mut ht: Option<&mut HuffTree>,
     out_max_eobrun: Option<&mut u16>,
-) {
+) -> u16 {
     let mut local_clen = [0u16; 256];
     if let Some(hc_ref) = hc.as_deref_mut() {
         hc_ref.clen.fill(0);
@@ -135,11 +156,12 @@ pub fn jpg_build_huffcodes(
         code <<= 1;
     }
 
+    let mut eob_mask = 0u16;
     let mut max_eob = 0u16;
-    for i in (0..=14).rev() {
+    for i in 0..=14 {
         if local_clen[i << 4] > 0 {
+            eob_mask |= 1u16 << i;
             max_eob = ((2u32 << i) - 1) as u16;
-            break;
         }
     }
     if let Some(hc_ref) = hc {
@@ -148,6 +170,7 @@ pub fn jpg_build_huffcodes(
     if let Some(eob_out) = out_max_eobrun {
         *eob_out = max_eob;
     }
+    eob_mask
 }
 
 #[inline(always)]
@@ -1112,7 +1135,7 @@ pub fn jpg_parse_jfif(
                     match target {
                         HuffBuildTarget::Decode(d) => {
                             let mut max_eob = 0u16;
-                            jpg_build_huffcodes(
+                            let mask = jpg_build_huffcodes_with_mask(
                                 clen,
                                 cval,
                                 None,
@@ -1120,6 +1143,9 @@ pub fn jpg_parse_jfif(
                                 Some(&mut max_eob),
                             );
                             d.max_eobrun[lval][rval] = max_eob;
+                            if lval == 1 {
+                                d.eob_mask[rval] = mask;
+                            }
                             d.htset[lval][rval] = true;
                         }
                         HuffBuildTarget::Encode(e) => {
@@ -1228,6 +1254,12 @@ pub fn jpg_parse_jfif(
                         "duplicate component in start-of-scan",
                     ));
                 }
+                if i > 0 && cmp < scan.cs_cmp[i - 1] {
+                    return Err(CodecError::fatal(
+                        stage,
+                        "component order mismatch in start-of-scan",
+                    ));
+                }
                 scan.cs_cmp[i] = cmp;
                 let huffdc = lbits_u8(segment[hpos + 1], 4) as usize;
                 let huffac = rbits_u8(segment[hpos + 1], 4) as usize;
@@ -1241,6 +1273,18 @@ pub fn jpg_parse_jfif(
                 geom.cmpnfo[cmp].huffac = huffac;
                 hpos += 2;
             }
+            if cs_cmpc > 1 {
+                let mut mcu_blocks = 0usize;
+                for &c in &scan.cs_cmp[..cs_cmpc] {
+                    mcu_blocks += geom.cmpnfo[c].h_samp * geom.cmpnfo[c].v_samp;
+                }
+                if mcu_blocks > 10 {
+                    return Err(CodecError::fatal(
+                        stage,
+                        "sampling factors too large for interleaved scan",
+                    ));
+                }
+            }
             scan.cs_from = usize::from(segment[hpos]);
             scan.cs_to = usize::from(segment[hpos + 1]);
             scan.cs_sah = lbits_u8(segment[hpos + 2], 4) as u8;
@@ -1251,7 +1295,7 @@ pub fn jpg_parse_jfif(
                     "spectral selection parameter out of range",
                 ));
             }
-            if scan.cs_sah >= 12 || scan.cs_sal >= 12 {
+            if scan.cs_sah >= 14 || scan.cs_sal >= 14 {
                 return Err(CodecError::fatal(
                     stage,
                     "successive approximation parameter out of range",
@@ -1371,7 +1415,17 @@ pub fn jpg_parse_jfif(
             stage,
             "sof15 marker found, image is coded arithm. diff. lossless",
         )),
+        0xCC => {
+            if !(len - 4).is_multiple_of(2) {
+                return Err(CodecError::fatal(stage, "size mismatch in dac marker"));
+            }
+            Ok(())
+        }
         0xE0..=0xEF | 0xFE => Ok(()),
+        0x00 | 0x01 | 0xFF => Err(CodecError::fatal(
+            stage,
+            "unsupported fill byte or standalone marker in header",
+        )),
         0xD0..=0xD7 => Err(CodecError::fatal(stage, "rst marker found out of place")),
         0xD8 => Err(CodecError::fatal(stage, "soi marker found out of place")),
         0xD9 => Err(CodecError::fatal(stage, "eoi marker found out of place")),
@@ -1413,6 +1467,90 @@ pub fn jpg_setup_imginfo(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn scan_hdr_tables(
+    hdrdata: &[u8],
+    geom: &mut ImageGeometry,
+    scan: &mut ScanParams,
+    warnings: &mut WarningState,
+    from_pjg: bool,
+    stage: StageId,
+    mut cmp_qtables: Option<&mut [u16]>,
+    mut sos_dc: Option<&mut ([u8; 32], usize)>,
+) -> Result<bool, CodecError> {
+    if cmp_qtables.is_some() {
+        geom.qtables = [[0; 64]; 4];
+        geom.jpegtype = JpegType::Unknown;
+        geom.cmpc = 0;
+    }
+    let mut hpos = 0usize;
+    let mut saw_sos = false;
+    let mut dqt_after_sos = false;
+
+    while hpos < hdrdata.len() {
+        let (seg_type, len) =
+            read_header_segment(hdrdata, hpos).map_err(|e| e.with_stage_if_none(stage))?;
+        let replay = cmp_qtables.is_some();
+        if (!replay && seg_type != 0xDA && seg_type != 0xC4 && seg_type != 0xDD)
+            || (replay && matches!(seg_type, 0xDB | 0xC0 | 0xC1 | 0xC2))
+        {
+            if !replay && seg_type == 0xDB && saw_sos {
+                dqt_after_sos = true;
+            }
+            jpg_parse_jfif(
+                geom,
+                scan,
+                None,
+                warnings,
+                &hdrdata[hpos..hpos + len],
+                from_pjg,
+                stage,
+            )?;
+        } else if seg_type == 0xDA && len >= 10 {
+            saw_sos = true;
+            let ns = usize::from(hdrdata[hpos + 4]);
+            if jpg_valid_sos_length(len, ns) {
+                let ss = usize::from(hdrdata[hpos + 5 + 2 * ns]);
+                let se = usize::from(hdrdata[hpos + 6 + 2 * ns]);
+                let ah = (hdrdata[hpos + 7 + 2 * ns] >> 4) & 0x0F;
+                if let Some((list, cnt)) = sos_dc.as_deref_mut() {
+                    if ss == 0 && ah == 0 {
+                        for k in 0..ns {
+                            if *cnt < list.len() {
+                                list[*cnt] = hdrdata[hpos + 5 + 2 * k];
+                                *cnt += 1;
+                            }
+                        }
+                    }
+                }
+                if geom.cmpc > 0 {
+                    for k in 0..ns {
+                        let jid = hdrdata[hpos + 5 + 2 * k];
+                        if let Some(cmp) = (0..geom.cmpc).position(|c| geom.cmpnfo[c].jid == jid) {
+                            let qidx = geom.cmpnfo[cmp].qtable_idx;
+                            if let Some(cqt) = cmp_qtables.as_deref_mut() {
+                                if ah == 0 && ss <= se && se < 64 {
+                                    let qi = usize::from(qidx.unwrap_or(0));
+                                    let base = cmp * 64;
+                                    cqt[base + ss..=base + se]
+                                        .copy_from_slice(&geom.qtables[qi][ss..=se]);
+                                }
+                            } else if !qidx.is_some_and(|q| geom.qtables[usize::from(q)][0] != 0) {
+                                return Err(CodecError::fatal(
+                                    stage,
+                                    "header information is incomplete",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        hpos += len;
+    }
+    Ok(dqt_after_sos)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn jpg_setup_imginfo_with_alloc(
     hdrdata: &[u8],
     huff_len: usize,
@@ -1426,40 +1564,19 @@ pub(crate) fn jpg_setup_imginfo_with_alloc(
     stage: StageId,
     alloc_buffers: bool,
 ) -> Result<(), CodecError> {
-    let mut hpos = 0usize;
-    let mut sos_dc_list = [0u8; 32];
-    let mut sos_dc_cnt = 0usize;
-
-    while hpos < hdrdata.len() {
-        let (seg_type, len) = read_header_segment(hdrdata, hpos)
-            .map_err(|e| e.with_stage_if_none(stage))?;
-        if seg_type != 0xDA && seg_type != 0xC4 && seg_type != 0xDD {
-            jpg_parse_jfif(
-                geom,
-                scan,
-                None,
-                warnings,
-                &hdrdata[hpos..hpos + len],
-                from_pjg,
-                stage,
-            )?;
-        } else if seg_type == 0xDA && len >= 10 {
-            let ns = usize::from(hdrdata[hpos + 4]);
-            if jpg_valid_sos_length(len, ns) {
-                let ss = hdrdata[hpos + 5 + 2 * ns];
-                let ah = (hdrdata[hpos + 7 + 2 * ns] >> 4) & 0x0F;
-                if ss == 0 && ah == 0 {
-                    for k in 0..ns {
-                        if sos_dc_cnt < sos_dc_list.len() {
-                            sos_dc_list[sos_dc_cnt] = hdrdata[hpos + 5 + 2 * k];
-                            sos_dc_cnt += 1;
-                        }
-                    }
-                }
-            }
-        }
-        hpos += len;
-    }
+    *geom = ImageGeometry::default();
+    let mut sos_dc = ([0u8; 32], 0usize);
+    let dqt_after_sos = scan_hdr_tables(
+        hdrdata,
+        geom,
+        scan,
+        warnings,
+        from_pjg,
+        stage,
+        None,
+        Some(&mut sos_dc),
+    )?;
+    let (sos_dc_list, sos_dc_cnt) = sos_dc;
 
     if geom.cmpc == 0 {
         return Err(CodecError::fatal(
@@ -1479,6 +1596,19 @@ pub(crate) fn jpg_setup_imginfo_with_alloc(
         {
             return Err(CodecError::fatal(stage, "header information is incomplete"));
         }
+    }
+    if dqt_after_sos {
+        let mut cqt = try_zeroed_vec(256)?;
+        scan_hdr_tables(hdrdata, geom, scan, warnings, from_pjg, stage, Some(&mut cqt), None)?;
+        for cmp in 0..geom.cmpc {
+            let qi = usize::from(geom.cmpnfo[cmp].qtable_idx.unwrap_or(0));
+            for bp in 0..64 {
+                if cqt[cmp * 64 + bp] == 0 {
+                    cqt[cmp * 64 + bp] = geom.qtables[qi][bp];
+                }
+            }
+        }
+        geom.cmp_qtables = cqt;
     }
 
     for cmp in 0..geom.cmpc {
@@ -1592,7 +1722,7 @@ pub(crate) fn jpg_setup_imginfo_with_alloc(
             coeffs.zdstylow[cmp] = try_zeroed_vec(bc)?;
         }
     } else {
-        for cmp in 0..geom.cmpc {
+        for cmp in 0..4 {
             coeffs.colldata[cmp].clear();
             coeffs.zdstdata[cmp].clear();
             coeffs.eobxhigh[cmp].clear();
@@ -1649,6 +1779,13 @@ pub fn jpg_rebuild_header(hdrdata: &mut Vec<u8>) -> Result<(), CodecError> {
     jpg_rebuild_header_with_stage(hdrdata, StageId::None)
 }
 
+#[inline(never)]
+fn try_push_u32(v: &mut Vec<u32>, val: u32) -> Result<(), CodecError> {
+    v.try_reserve(1).map_err(|_| CodecError::OutOfMemory)?;
+    v.push(val);
+    Ok(())
+}
+
 pub fn read_jpeg(
     reader: &mut ByteReader<'_>,
     bufs: &mut JpegBuffers,
@@ -1669,11 +1806,9 @@ pub fn read_jpeg(
     bufs.has_rst_err = false;
     bufs.padbit = -1;
     bufs.scnp.clear();
-    bufs.scnp
-        .try_reserve(1)
-        .map_err(|_| CodecError::OutOfMemory)?;
-    bufs.scnp.push(0);
+    try_push_u32(&mut bufs.scnp, 0)?;
     bufs.rstp.clear();
+    bufs.scan_rst_end.clear();
     let mut rst_order_err = false;
 
     let mut hdrw = Vec::<u8>::new();
@@ -1744,15 +1879,15 @@ pub fn read_jpeg(
                                 "coded image data exceeds maximum supported size",
                             ));
                         }
-                        scan_rst
-                            .try_reserve(1)
-                            .map_err(|_| CodecError::OutOfMemory)?;
                         let cur_written = huffw.len();
-                        scan_rst.push(if cur_written > scan_start {
-                            (cur_written - 1) as u32
-                        } else {
-                            LEADING_RST_SENTINEL
-                        });
+                        try_push_u32(
+                            &mut scan_rst,
+                            if cur_written > scan_start {
+                                (cur_written - 1) as u32
+                            } else {
+                                LEADING_RST_SENTINEL
+                            },
+                        )?;
                         cpos = cpos.wrapping_add(1);
                         crst += 1;
                     } else {
@@ -1772,10 +1907,8 @@ pub fn read_jpeg(
                             .map_err(|_| CodecError::OutOfMemory)?;
                         bufs.rstp.extend_from_slice(&scan_rst);
                         bufs.rstc = bufs.rstp.len();
-                        bufs.scnp
-                            .try_reserve(1)
-                            .map_err(|_| CodecError::OutOfMemory)?;
-                        bufs.scnp.push(huffw.len() as u32);
+                        try_push_u32(&mut bufs.scan_rst_end, bufs.rstc as u32)?;
+                        try_push_u32(&mut bufs.scnp, huffw.len() as u32)?;
 
                         if crst > 0 {
                             bufs.has_rst_err = true;
@@ -1898,6 +2031,21 @@ pub fn read_jpeg(
     Ok(())
 }
 
+#[inline(never)]
+fn emit_checked(out: &mut Vec<u8>, emitted: &mut usize, bytes: &[u8]) -> Result<(), CodecError> {
+    if bytes.len() > MAX_MERGED_JPEG_BYTES.saturating_sub(*emitted) {
+        return Err(CodecError::fatal(
+            StageId::MergeJpeg,
+            "merged jpeg exceeds maximum supported size",
+        ));
+    }
+    *emitted += bytes.len();
+    out.try_reserve(bytes.len())
+        .map_err(|_| CodecError::OutOfMemory)?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
 pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecError> {
     let stage = StageId::MergeJpeg;
     let min_out = 4usize
@@ -1910,16 +2058,6 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
         ));
     }
     let mut emitted = 0usize;
-    let check_emitted = |emitted: &mut usize, add: usize| -> Result<(), CodecError> {
-        if add > MAX_MERGED_JPEG_BYTES.saturating_sub(*emitted) {
-            return Err(CodecError::fatal(
-                stage,
-                "merged jpeg exceeds maximum supported size",
-            ));
-        }
-        *emitted += add;
-        Ok(())
-    };
     let est = bufs
         .hdrdata
         .len()
@@ -1928,8 +2066,7 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
         .saturating_add(64)
         .min(64 << 20);
     out.try_reserve(est).map_err(|_| CodecError::OutOfMemory)?;
-    check_emitted(&mut emitted, 2)?;
-    out.extend_from_slice(&[0xFF, 0xD8]);
+    emit_checked(out, &mut emitted, &[0xFF, 0xD8])?;
 
     let mut hpos = 0usize;
     let mut rpos = 0usize;
@@ -1945,11 +2082,7 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
             hpos += len;
         }
 
-        let hdr_chunk = hpos - tmp;
-        check_emitted(&mut emitted, hdr_chunk)?;
-        out.try_reserve(hdr_chunk)
-            .map_err(|_| CodecError::OutOfMemory)?;
-        out.extend_from_slice(&bufs.hdrdata[tmp..hpos]);
+        emit_checked(out, &mut emitted, &bufs.hdrdata[tmp..hpos])?;
 
         if seg_type != 0xDA {
             break;
@@ -1966,14 +2099,14 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
             return Err(CodecError::fatal(stage, "corrupted scan position data"));
         }
 
-        while rpos < bufs.rstp.len()
-            && rpos < bufs.rstc
-            && bufs.rstp[rpos] == LEADING_RST_SENTINEL
-        {
-            let rst = (0xD0 + (cpos & 7)) as u8;
-            check_emitted(&mut emitted, 2)?;
-            out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
-            out.extend_from_slice(&[0xFF, rst]);
+        let rst_cap = bufs.rstp.len().min(bufs.rstc);
+        let rst_limit = bufs
+            .scan_rst_end
+            .get(scan - 1)
+            .map_or(rst_cap, |&end| (end as usize).min(rst_cap));
+
+        while rpos < rst_limit && bufs.rstp[rpos] == LEADING_RST_SENTINEL {
+            emit_checked(out, &mut emitted, &[0xFF, (0xD0 + (cpos & 7)) as u8])?;
             rpos += 1;
             cpos += 1;
         }
@@ -1982,7 +2115,7 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
         let scan_end = bufs.scnp[scan] as usize;
         let mut ipos = scan_start;
         while ipos < scan_end {
-            let next_rst_pos = if rpos < bufs.rstp.len() && rpos < bufs.rstc {
+            let next_rst_pos = if rpos < rst_limit {
                 (bufs.rstp[rpos] as usize).min(scan_end)
             } else {
                 scan_end
@@ -1993,20 +2126,12 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
                 let slice = &bufs.huffdata[ipos..next_rst_pos];
                 if let Some(ff_off) = slice.iter().position(|&b| b == 0xFF) {
                     if ff_off > 0 {
-                        check_emitted(&mut emitted, ff_off)?;
-                        out.try_reserve(ff_off)
-                            .map_err(|_| CodecError::OutOfMemory)?;
-                        out.extend_from_slice(&slice[..ff_off]);
+                        emit_checked(out, &mut emitted, &slice[..ff_off])?;
                     }
-                    check_emitted(&mut emitted, 2)?;
-                    out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
-                    out.extend_from_slice(&[0xFF, 0x00]);
+                    emit_checked(out, &mut emitted, &[0xFF, 0x00])?;
                     ipos += ff_off + 1;
                 } else {
-                    check_emitted(&mut emitted, slice.len())?;
-                    out.try_reserve(slice.len())
-                        .map_err(|_| CodecError::OutOfMemory)?;
-                    out.extend_from_slice(slice);
+                    emit_checked(out, &mut emitted, slice)?;
                     ipos = next_rst_pos;
                 }
             }
@@ -2019,20 +2144,12 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
             // Emit byte at next_rst_pos and any RST markers attached to `ipos`.
             let b = bufs.huffdata[ipos];
             if b == 0xFF {
-                check_emitted(&mut emitted, 2)?;
-                out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
-                out.extend_from_slice(&[0xFF, 0x00]);
+                emit_checked(out, &mut emitted, &[0xFF, 0x00])?;
             } else {
-                check_emitted(&mut emitted, 1)?;
-                out.try_reserve(1).map_err(|_| CodecError::OutOfMemory)?;
-                out.push(b);
+                emit_checked(out, &mut emitted, &[b])?;
             }
-            while rpos < bufs.rstp.len() && rpos < bufs.rstc && ipos == (bufs.rstp[rpos] as usize)
-            {
-                let rst = (0xD0 + (cpos & 7)) as u8;
-                check_emitted(&mut emitted, 2)?;
-                out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
-                out.extend_from_slice(&[0xFF, rst]);
+            while rpos < rst_limit && ipos == (bufs.rstp[rpos] as usize) {
+                emit_checked(out, &mut emitted, &[0xFF, (0xD0 + (cpos & 7)) as u8])?;
                 rpos += 1;
                 cpos += 1;
             }
@@ -2040,29 +2157,18 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
         }
 
         if bufs.has_rst_err && (scan - 1) < bufs.rst_err.len() {
-            let rem_rst = usize::from(bufs.rst_err[scan - 1]);
-            if rem_rst > 0 {
-                check_emitted(&mut emitted, rem_rst * 2)?;
-                out.try_reserve(rem_rst * 2)
-                    .map_err(|_| CodecError::OutOfMemory)?;
-                for _ in 0..rem_rst {
-                    let rst = (0xD0 + (cpos & 7)) as u8;
-                    out.extend_from_slice(&[0xFF, rst]);
-                    cpos += 1;
-                }
+            for _ in 0..usize::from(bufs.rst_err[scan - 1]) {
+                emit_checked(out, &mut emitted, &[0xFF, (0xD0 + (cpos & 7)) as u8])?;
+                cpos += 1;
             }
         }
 
         scan += 1;
     }
 
-    let tail_len = 2usize.saturating_add(bufs.grbgdata.len());
-    check_emitted(&mut emitted, tail_len)?;
-    out.try_reserve(tail_len)
-        .map_err(|_| CodecError::OutOfMemory)?;
-    out.extend_from_slice(&[0xFF, 0xD9]);
+    emit_checked(out, &mut emitted, &[0xFF, 0xD9])?;
     if !bufs.grbgdata.is_empty() {
-        out.extend_from_slice(&bufs.grbgdata);
+        emit_checked(out, &mut emitted, &bufs.grbgdata)?;
     }
 
     Ok(())
@@ -2457,6 +2563,8 @@ pub fn decode_jpeg(
                                     if (eob as usize) == scan.cs_from
                                         && peobrun > 0
                                         && peobrun < max_eob
+                                        && eob_greedy_chunk(huff.eob_mask[aci], peobrun + eobrun)
+                                            != peobrun
                                     {
                                         warnings.record(
                                             stage,
@@ -2541,6 +2649,8 @@ pub fn decode_jpeg(
                                     if (e as usize) == scan.cs_from
                                         && peobrun > 0
                                         && peobrun < max_eob
+                                        && eob_greedy_chunk(huff.eob_mask[aci], peobrun + eobrun)
+                                            != peobrun
                                     {
                                         warnings.record(
                                             stage,
@@ -2637,10 +2747,7 @@ pub fn decode_jpeg(
                         {
                             warnings.record(stage, "false use of rst markers");
                         }
-                        decoded_rstp
-                            .try_reserve(1)
-                            .map_err(|_| CodecError::OutOfMemory)?;
-                        decoded_rstp.push(rbyte);
+                        try_push_u32(&mut decoded_rstp, rbyte)?;
                     }
                 }
             } else if sta == 2 {
@@ -2648,8 +2755,8 @@ pub fn decode_jpeg(
                 if next_scn >= bufs.scnp.len() || huffr.getpos() != (bufs.scnp[next_scn] as usize)
                 {
                     warnings.record(stage, "scan data boundary mismatch");
-                    if next_scn < bufs.scnp.len() {
-                        huffr.setpos(bufs.scnp[next_scn] as isize, 8);
+                    if let Some(&next_off) = bufs.scnp.get(next_scn) {
+                        huffr.setpos(isize::try_from(next_off).unwrap_or(isize::MAX), 8);
                     }
                 }
                 bufs.scnc += 1;
@@ -2695,6 +2802,7 @@ pub fn recode_jpeg(
     scan.rsti = 0;
     bufs.scnp.clear();
     bufs.rstp.clear();
+    bufs.scan_rst_end.clear();
 
     let mut hpos = 0usize;
     let mut tile = BlockTile::new();
@@ -3003,13 +3111,13 @@ pub fn recode_jpeg(
                 if huffw.num_bytes_written() == 0 {
                     return Err(CodecError::fatal(stage, "invalid restart marker position"));
                 }
-                if bufs.rstc == i32::MAX as usize {
-                    return Err(CodecError::fatal(stage, "too many restart markers"));
+                if bufs.rstc >= MAX_RST_ENTRIES {
+                    return Err(CodecError::fatal(
+                        stage,
+                        "coded image data exceeds maximum supported size",
+                    ));
                 }
-                bufs.rstp
-                    .try_reserve(1)
-                    .map_err(|_| CodecError::OutOfMemory)?;
-                bufs.rstp.push((huffw.num_bytes_written() - 1) as u32);
+                try_push_u32(&mut bufs.rstp, (huffw.num_bytes_written() - 1) as u32)?;
                 bufs.rstc += 1;
             }
         }

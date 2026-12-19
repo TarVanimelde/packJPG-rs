@@ -1295,6 +1295,18 @@ impl ModelS {
         Ok(child)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn shift_context_sparse(&mut self, cu: usize) -> Result<(), AriError> {
+        let mut next = self.contexts;
+        for i in (2..=self.max_order).rev() {
+            let parent = self.contexts[i - 1] as usize;
+            next[i] = self.step_link(parent, cu, i < self.max_order)?;
+        }
+        self.contexts = next;
+        Ok(())
+    }
+
     #[inline(always)]
     pub fn shift_context(&mut self, c: i32) -> Result<(), AriError> {
         if self.max_order < 2 || c < 0 {
@@ -1316,11 +1328,7 @@ impl ModelS {
             return Ok(());
         }
 
-        for i in (2..=self.max_order).rev() {
-            let parent = self.contexts[i - 1] as usize;
-            self.contexts[i] = self.step_link(parent, cu, i < self.max_order)?;
-        }
-        Ok(())
+        self.shift_context_sparse(cu)
     }
 
     #[inline(always)]
@@ -1541,6 +1549,9 @@ impl ModelS {
         scale: u32,
     ) -> Result<(DecodedSymbol, Symbol), AriError> {
         let tot = self.totals_slice();
+        if tot[0] == 0 || scale != tot[0] || count >= tot[0] {
+            return Err(AriError::Corrupted);
+        }
         let c = if self.totals_end <= 16 {
             tot[1..self.totals_end]
                 .iter()
@@ -3039,6 +3050,7 @@ impl ModelB {
             return Err(AriError::Corrupted);
         }
 
+        let mut next = self.contexts;
         for i in (2..=self.max_order).rev() {
             let req_width = if i == self.max_order {
                 self.leaf_link_width
@@ -3063,8 +3075,9 @@ impl ModelB {
                 child = self.alloc_node_sized(child_width)?;
                 self.links_pool[parent_links + cu] = child;
             }
-            self.contexts[i] = child;
+            next[i] = child;
         }
+        self.contexts = next;
         Ok(())
     }
 
@@ -3160,10 +3173,14 @@ pub fn encode_equiprobable_bit(enc: &mut ArithmeticEncoder, bit: u8) -> Result<(
     enc.normalize(clow_local, chigh_local)
 }
 
-#[inline]
+#[inline(never)]
 pub fn decode_equiprobable_bit(dec: &mut ArithmeticDecoder<'_>) -> Result<u8, AriError> {
-    debug_assert!(dec.chigh >= dec.clow && dec.ccode >= dec.clow && dec.ccode <= dec.chigh);
+    dec.cstep = 0;
+    dec.cscale = 0;
     let clow_base = dec.clow;
+    if dec.chigh < clow_base || dec.ccode < clow_base || dec.ccode > dec.chigh {
+        return Err(AriError::Corrupted);
+    }
     let cstep = ((dec.chigh - clow_base) + 1) >> 1;
     if cstep == 0 {
         return Err(AriError::Corrupted);
@@ -4835,6 +4852,58 @@ mod tests {
             (ms_lg.current_order, ms_lg.sb0_count, ms_lg.scoreboard.clone()),
             saved_lg
         );
+
+        // 12. PA-1: decode_equiprobable_bit clears cstep/cscale and rejects bad decoder bounds
+        let mut enc_eq = ArithmeticEncoder::new();
+        encode_equiprobable_bit(&mut enc_eq, 0).unwrap();
+        enc_eq
+            .encode(Symbol {
+                low_count: 0,
+                high_count: 1,
+                scale: 2,
+            })
+            .unwrap();
+        let eq_bytes = enc_eq.finalize().unwrap();
+        let mut dec_eq = ArithmeticDecoder::new(&eq_bytes).unwrap();
+        dec_eq.decode_count(2).unwrap();
+        assert_eq!(decode_equiprobable_bit(&mut dec_eq), Ok(0));
+        assert_eq!(
+            dec_eq.decode(Symbol {
+                low_count: 0,
+                high_count: 1,
+                scale: 2,
+            }),
+            Err(AriError::Corrupted)
+        );
+        dec_eq.clow = 10;
+        dec_eq.chigh = 5;
+        assert_eq!(decode_equiprobable_bit(&mut dec_eq), Err(AriError::Corrupted));
+
+        // 13. PA-2: ModelS::convert_symbol_to_int rejects uninitialized totals, bad scale, and count >= scale
+        let mut ms_pa2 = ModelS::new(4, 2, 1, 255).unwrap();
+        assert_eq!(ms_pa2.convert_symbol_to_int(0, 1), Err(AriError::Corrupted));
+        let sc_pa2 = ms_pa2.get_symbol_scale().unwrap();
+        assert_eq!(
+            ms_pa2.convert_symbol_to_int(sc_pa2, sc_pa2),
+            Err(AriError::Corrupted)
+        );
+        assert_eq!(
+            ms_pa2.convert_symbol_to_int(0, sc_pa2 + 1),
+            Err(AriError::Corrupted)
+        );
+        assert_eq!(ms_pa2.current_order, ms_pa2.max_order);
+        let mut enc_pa2 = ArithmeticEncoder::new();
+        ms_pa2.encode(&mut enc_pa2, 2).unwrap();
+        let sc_pa2_ne = ms_pa2.get_symbol_scale().unwrap();
+        assert_eq!(
+            ms_pa2.convert_symbol_to_int(sc_pa2_ne + 100, sc_pa2_ne + 200),
+            Err(AriError::Corrupted)
+        );
+        assert_eq!(
+            ms_pa2.convert_symbol_to_int(sc_pa2_ne, sc_pa2_ne),
+            Err(AriError::Corrupted)
+        );
+        assert_eq!(ms_pa2.current_order, ms_pa2.max_order);
     }
 }
 

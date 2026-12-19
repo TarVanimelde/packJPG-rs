@@ -27,7 +27,7 @@ const K_MAX_RST_ERR_BYTES: usize = 65_536;
 
 #[inline(always)]
 fn get_context_nnb(pos: usize, w: usize) -> (Option<usize>, Option<usize>) {
-    if pos == 0 {
+    if pos == 0 || w == 0 {
         (None, None)
     } else if pos.is_multiple_of(w) {
         let b = pos - w;
@@ -1676,7 +1676,6 @@ fn idct_with_dc(dc: &[i16], bands: &[&[i16]; 7], w: &[i32; 8], dpos: usize) -> i
 fn scale_dc_pred(mut pred: i32, q0: u32, recip: &RecipTable) -> i32 {
     pred = clamped_i32(-(1024 * DCT_RSC_FACTOR), 1016 * DCT_RSC_FACTOR, pred);
     if q0 == 0 {
-        debug_assert!(q0 > 0);
         return 0;
     } else {
         let mag = recip.div_u32(pred.unsigned_abs(), q0) as i32;
@@ -1695,9 +1694,69 @@ fn wrap_dc_delta(mut val: i32, absmaxp: i32, absmaxn: i32, corr_f: i32) -> i16 {
     val as i16
 }
 
+#[cold]
+#[inline(never)]
+fn validate_coeff_layout(
+    geom: &ImageGeometry,
+    coeffs: &CoeffStorage,
+    stage: StageId,
+    require_zdst: bool,
+    require_bch_and_eob: bool,
+) -> Result<(), CodecError> {
+    if geom.cmpc > 4 {
+        return Err(CodecError::fatal(stage, "invalid component count"));
+    }
+    for cmp in 0..geom.cmpc {
+        let ci = &geom.cmpnfo[cmp];
+        let bc = ci.bc;
+        let total = bc
+            .checked_mul(64)
+            .ok_or_else(|| CodecError::fatal(stage, "component block count overflow"))?;
+        if ci.qtable_idx.is_some_and(|q| q >= 4) {
+            return Err(CodecError::fatal(stage, "quantization table index out of range"));
+        }
+        if coeffs.colldata[cmp].len() < total
+            || (require_zdst
+                && (coeffs.zdstdata[cmp].len() < bc
+                    || coeffs.zdstxlow[cmp].len() < bc
+                    || coeffs.zdstylow[cmp].len() < bc))
+            || (require_bch_and_eob
+                && ((bc > 0 && (ci.bch == 0 || ci.bch > bc))
+                    || coeffs.eobxhigh[cmp].len() < bc
+                    || coeffs.eobyhigh[cmp].len() < bc))
+        {
+            return Err(CodecError::fatal(stage, "coefficient buffer size mismatch"));
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn valid_dc_cmp(
+    geom: &ImageGeometry,
+    coeffs: &CoeffStorage,
+    cmp: usize,
+) -> Option<(usize, usize, u32)> {
+    let ci = &geom.cmpnfo[cmp];
+    let bc = ci.bc;
+    let w = ci.bch;
+    if bc <= 1 || w == 0 || ci.qtable_idx.is_some_and(|q| q >= 4) {
+        return None;
+    }
+    let total = bc.checked_mul(64)?;
+    if coeffs.colldata[cmp].len() < total {
+        return None;
+    }
+    let q0 = u32::from(geom.quant(cmp, 0));
+    (q0 != 0).then_some((bc, w, q0))
+}
+
 pub fn adapt_icos(geom: &ImageGeometry, idct: &mut IdctTables) {
     let mut quant = [0u16; 64];
-    for cmp in 0..geom.cmpc {
+    for cmp in 0..geom.cmpc.min(4) {
+        if geom.cmpnfo[cmp].qtable_idx.is_some_and(|q| q >= 4) {
+            continue;
+        }
         for ipos in 0..64 {
             let q = geom.quant(cmp, usize::from(ZIGZAG[ipos]));
             quant[ipos] = if q >= 2048 { 0 } else { q };
@@ -1747,6 +1806,7 @@ fn check_band_range(cmp: usize, bpos: usize, band: &[i16], absmax: i32) -> Resul
 }
 
 pub fn check_value_range(geom: &ImageGeometry, coeffs: &CoeffStorage) -> Result<(), CodecError> {
+    validate_coeff_layout(geom, coeffs, StageId::CheckValueRange, false, false)?;
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
         for bpos in 0..64 {
@@ -1758,14 +1818,11 @@ pub fn check_value_range(geom: &ImageGeometry, coeffs: &CoeffStorage) -> Result<
 
 pub fn predict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffStorage) {
     let recip = recip_table();
-    for cmp in 0..geom.cmpc {
-        let bc = geom.cmpnfo[cmp].bc;
-        let w = geom.cmpnfo[cmp].bch;
-        if bc <= 1 || w == 0 {
+    for cmp in 0..geom.cmpc.min(4) {
+        let Some((bc, w, q0)) = valid_dc_cmp(geom, coeffs, cmp) else {
             continue;
-        }
+        };
         let h = geom.cmpnfo[cmp].bcv;
-        let q0 = u32::from(geom.quant(cmp, 0));
         let absmaxp = geom.max_v(cmp, 0);
         let absmaxn = -absmaxp;
         let corr_f = (2 * absmaxp) + 1;
@@ -1783,7 +1840,7 @@ pub fn predict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffSto
         let row_ac = [ac(1), ac(5), ac(6), ac(14), ac(15), ac(27), ac(28)];
         let col_ac = [ac(2), ac(3), ac(9), ac(10), ac(20), ac(21), ac(35)];
 
-        if w > 0 && h > 0 && w.checked_mul(h) == Some(bc) {
+        if h > 0 && w.checked_mul(h) == Some(bc) {
             for py in (1..h).rev() {
                 let row_off = py * w;
                 for px in (1..w).rev() {
@@ -1835,14 +1892,11 @@ pub fn predict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffSto
 
 pub fn unpredict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffStorage) {
     let recip = recip_table();
-    for cmp in 0..geom.cmpc {
-        let bc = geom.cmpnfo[cmp].bc;
-        let w = geom.cmpnfo[cmp].bch;
-        if bc <= 1 || w == 0 {
+    for cmp in 0..geom.cmpc.min(4) {
+        let Some((bc, w, q0)) = valid_dc_cmp(geom, coeffs, cmp) else {
             continue;
-        }
+        };
         let h = geom.cmpnfo[cmp].bcv;
-        let q0 = u32::from(geom.quant(cmp, 0));
         let absmaxp = geom.max_v(cmp, 0);
         let absmaxn = -absmaxp;
         let corr_f = (2 * absmaxp) + 1;
@@ -1860,7 +1914,7 @@ pub fn unpredict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffS
         let row_ac = [ac(1), ac(5), ac(6), ac(14), ac(15), ac(27), ac(28)];
         let col_ac = [ac(2), ac(3), ac(9), ac(10), ac(20), ac(21), ac(35)];
 
-        if w > 0 && h > 0 && w.checked_mul(h) == Some(bc) {
+        if h > 0 && w.checked_mul(h) == Some(bc) {
             for dpos in 1..w {
                 let pa = idct_with_dc(dc_band, &row_ac, w8x1_7, dpos - 1);
                 let xa = idct_ac_dot(&row_ac, w8x1_0, dpos);
@@ -1912,8 +1966,21 @@ pub fn unpredict_dc(geom: &ImageGeometry, idct: &IdctTables, coeffs: &mut CoeffS
 }
 
 pub fn calc_zdst_lists(geom: &ImageGeometry, coeffs: &mut CoeffStorage) {
+    if geom.cmpc > 4 {
+        return;
+    }
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
+        let Some(total) = bc.checked_mul(64) else {
+            return;
+        };
+        if coeffs.colldata[cmp].len() < total
+            || coeffs.zdstdata[cmp].len() < bc
+            || coeffs.zdstxlow[cmp].len() < bc
+            || coeffs.zdstylow[cmp].len() < bc
+        {
+            return;
+        }
         coeffs.zdstdata[cmp][..bc].fill(0);
         coeffs.zdstxlow[cmp][..bc].fill(0);
         coeffs.zdstylow[cmp][..bc].fill(0);
@@ -1946,30 +2013,9 @@ pub fn check_range_and_build_zdst(
     geom: &ImageGeometry,
     coeffs: &mut CoeffStorage,
 ) -> Result<(), CodecError> {
-    if geom.cmpc > 4 {
-        return Err(CodecError::fatal(
-            StageId::CheckValueRange,
-            "invalid component count",
-        ));
-    }
+    validate_coeff_layout(geom, coeffs, StageId::CheckValueRange, true, false)?;
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
-        let Some(total) = bc.checked_mul(64) else {
-            return Err(CodecError::fatal(
-                StageId::CheckValueRange,
-                "component block count overflow",
-            ));
-        };
-        if coeffs.colldata[cmp].len() < total
-            || coeffs.zdstdata[cmp].len() < bc
-            || coeffs.zdstxlow[cmp].len() < bc
-            || coeffs.zdstylow[cmp].len() < bc
-        {
-            return Err(CodecError::fatal(
-                StageId::CheckValueRange,
-                "coefficient buffer size mismatch",
-            ));
-        }
         check_band_range(cmp, 0, coeffs.band(cmp, 0, bc), geom.max_v(cmp, 0))?;
 
         coeffs.zdstdata[cmp][..bc].fill(0);
@@ -2039,6 +2085,7 @@ fn pack_pjg_inner(
     out: &mut Vec<u8>,
     stage: StageId,
 ) -> Result<(), CodecError> {
+    validate_coeff_layout(geom, coeffs, stage, true, true)?;
     if settings.disc_meta {
         jpg_rebuild_header_with_stage(&mut bufs.hdrdata, stage)?;
     }
@@ -2253,28 +2300,52 @@ fn unpack_pjg_inner(
         false,
     )?;
 
+    let res = unpack_pjg_body(
+        geom,
+        coeffs,
+        settings,
+        bufs,
+        &mut decoder,
+        max_generic,
+        stage,
+    );
+    if res.is_err() {
+        clear_coeffs(coeffs);
+    }
+    res
+}
+
+fn unpack_pjg_body(
+    geom: &ImageGeometry,
+    coeffs: &mut CoeffStorage,
+    settings: &CodecSettings,
+    bufs: &mut JpegBuffers,
+    decoder: &mut ArithmeticDecoder<'_>,
+    max_generic: usize,
+    stage: StageId,
+) -> Result<(), CodecError> {
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
-        pjg_decode_zstscan(coeffs, &mut decoder, cmp, stage)?;
+        pjg_decode_zstscan(coeffs, decoder, cmp, stage)?;
         coeffs.zdstdata[cmp] = try_zeroed_vec(bc)?;
-        pjg_decode_zdst_high(geom, coeffs, &mut decoder, cmp)?;
+        pjg_decode_zdst_high(geom, coeffs, decoder, cmp)?;
         let total = bc.checked_mul(64).ok_or(CodecError::OutOfMemory)?;
         coeffs.colldata[cmp] = try_zeroed_vec(total)?;
         coeffs.eobxhigh[cmp] = try_zeroed_vec(bc)?;
         coeffs.eobyhigh[cmp] = try_zeroed_vec(bc)?;
-        pjg_decode_ac_high(geom, coeffs, settings, &mut decoder, cmp)?;
+        pjg_decode_ac_high(geom, coeffs, settings, decoder, cmp)?;
         coeffs.zdstxlow[cmp] = try_zeroed_vec(bc)?;
         coeffs.zdstylow[cmp] = try_zeroed_vec(bc)?;
-        pjg_decode_zdst_low(geom, coeffs, &mut decoder, cmp)?;
-        pjg_decode_ac_low(geom, coeffs, settings, &mut decoder, cmp)?;
-        pjg_decode_dc(geom, coeffs, settings, &mut decoder, cmp)?;
+        pjg_decode_zdst_low(geom, coeffs, decoder, cmp)?;
+        pjg_decode_ac_low(geom, coeffs, settings, decoder, cmp)?;
+        pjg_decode_dc(geom, coeffs, settings, decoder, cmp)?;
     }
 
-    let has_grbg = decode_equiprobable_bit(&mut decoder)?;
+    let has_grbg = decode_equiprobable_bit(decoder)?;
     if has_grbg == 0 {
         bufs.grbgdata.clear();
     } else {
-        let Some(grbg) = pjg_decode_generic(&mut decoder, max_generic)? else {
+        let Some(grbg) = pjg_decode_generic(decoder, max_generic)? else {
             return Err(CodecError::fatal(
                 stage,
                 "corrupted or oversized trailing data",
@@ -2282,8 +2353,13 @@ fn unpack_pjg_inner(
         };
         bufs.grbgdata = grbg;
     }
-
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn clear_coeffs(coeffs: &mut CoeffStorage) {
+    *coeffs = CoeffStorage::default();
 }
 
 #[cfg(test)]
@@ -2385,5 +2461,132 @@ mod tests {
 
         let hdr_short_dht = vec![0xFF, 0xC4, 0x00, 0x05, 0x00, 0x05, 0x00];
         assert_all_modes_reject(&build_crafted_pjg(&hdr_short_dht, 0, None));
+    }
+
+    #[test]
+    fn pa5_internal_preconditions_and_mid_stream_cleanup() {
+        use crate::context::CodecContext;
+
+        // 1. pack_pjg rejects cmpc > 4, empty colldata, and bch == 0 with bc > 0
+        let mut ctx = CodecContext::new(&CodecOptions::default());
+        ctx.geom.cmpc = 5;
+        let mut out = Vec::new();
+        assert!(pack_pjg(&mut ctx.bufs, &ctx.geom, &mut ctx.coeffs, &ctx.settings, &mut out).is_err());
+
+        ctx.geom.cmpc = 1;
+        ctx.geom.cmpnfo[0].bc = 1;
+        ctx.geom.cmpnfo[0].bch = 1;
+        ctx.geom.cmpnfo[0].qtable_idx = Some(0);
+        ctx.geom.qtables[0] = [16; 64];
+        ctx.coeffs.zdstdata[0] = vec![0; 1];
+        assert!(pack_pjg(&mut ctx.bufs, &ctx.geom, &mut ctx.coeffs, &ctx.settings, &mut out).is_err());
+
+        ctx.geom.cmpnfo[0].bc = 2;
+        ctx.geom.cmpnfo[0].bch = 0;
+        ctx.coeffs.colldata[0] = vec![0; 128];
+        ctx.coeffs.zdstdata[0] = vec![0; 2];
+        ctx.coeffs.zdstxlow[0] = vec![0; 2];
+        ctx.coeffs.zdstylow[0] = vec![0; 2];
+        ctx.coeffs.eobxhigh[0] = vec![0; 2];
+        ctx.coeffs.eobyhigh[0] = vec![0; 2];
+        assert!(pack_pjg(&mut ctx.bufs, &ctx.geom, &mut ctx.coeffs, &ctx.settings, &mut out).is_err());
+        assert_eq!(get_context_nnb(1, 0), (None, None));
+
+        // 2. predict_dc / unpredict_dc / adapt_icos / calc_zdst_lists / check_value_range guard bad ctx
+        let mut bad = CodecContext::new(&CodecOptions::default());
+        bad.geom.cmpc = 1;
+        bad.geom.cmpnfo[0].bc = 2;
+        bad.geom.cmpnfo[0].bch = 2;
+        bad.geom.cmpnfo[0].bcv = 1;
+        bad.geom.cmpnfo[0].qtable_idx = Some(0);
+        bad.geom.qtables[0] = [0; 64];
+        bad.coeffs.colldata[0] = vec![0; 128];
+        adapt_icos(&bad.geom, &mut bad.idct);
+        predict_dc(&bad.geom, &bad.idct, &mut bad.coeffs);
+        unpredict_dc(&bad.geom, &bad.idct, &mut bad.coeffs);
+
+        bad.geom.qtables[0] = [16; 64];
+        bad.coeffs.colldata[0] = vec![0; 64];
+        predict_dc(&bad.geom, &bad.idct, &mut bad.coeffs);
+        unpredict_dc(&bad.geom, &bad.idct, &mut bad.coeffs);
+        calc_zdst_lists(&bad.geom, &mut bad.coeffs);
+        assert!(check_value_range(&bad.geom, &bad.coeffs).is_err());
+
+        bad.geom.cmpc = 5;
+        adapt_icos(&bad.geom, &mut bad.idct);
+        predict_dc(&bad.geom, &bad.idct, &mut bad.coeffs);
+        unpredict_dc(&bad.geom, &bad.idct, &mut bad.coeffs);
+        calc_zdst_lists(&bad.geom, &mut bad.coeffs);
+        assert!(check_value_range(&bad.geom, &bad.coeffs).is_err());
+
+        // 3. unpack_pjg releases earlier-component lazy vecs on mid-stream error
+        let mut hdr_2c = Vec::new();
+        hdr_2c.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00, 0x10]);
+        hdr_2c.extend(std::iter::repeat_n(0x00u8, 63));
+        hdr_2c.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0E, 0x08, 0x00, 0x08, 0x00, 0x08, 0x02, 0x01, 0x11, 0x00, 0x02,
+            0x11, 0x00,
+        ]);
+        for tc_th in [0x00u8, 0x10] {
+            hdr_2c.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, tc_th, 1]);
+            hdr_2c.extend(std::iter::repeat_n(0x00u8, 15));
+            hdr_2c.push(0x00);
+        }
+        hdr_2c.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x02, 0x00, 0x00, 0x3F, 0x00,
+        ]);
+        let mut g_geom = ImageGeometry::default();
+        let mut g_scan = ScanParams::default();
+        let mut g_coeffs = CoeffStorage::default();
+        let mut g_set = CodecSettings::from(&CodecOptions::default());
+        let mut g_warn = WarningState::default();
+        let mut hdr_raw = hdr_2c.clone();
+        pjg_unoptimize_header(&mut hdr_raw, StageId::UnpackPjg).unwrap();
+        jpg_setup_imginfo_with_alloc(
+            &hdr_raw,
+            0,
+            1024,
+            &mut g_geom,
+            &mut g_scan,
+            &mut g_coeffs,
+            &mut g_set,
+            &mut g_warn,
+            true,
+            StageId::UnpackPjg,
+            true,
+        )
+        .unwrap();
+        let mut enc3 = ArithmeticEncoder::new();
+        pjg_encode_generic(&mut enc3, &hdr_2c).unwrap();
+        encode_equiprobable_bit(&mut enc3, 1).unwrap();
+        encode_equiprobable_bit(&mut enc3, 0).unwrap();
+        for cmp in 0..2 {
+            pjg_encode_zstscan(&g_geom, &mut g_coeffs, &mut enc3, cmp).unwrap();
+            pjg_encode_zdst_high(&g_geom, &g_coeffs, &mut enc3, cmp).unwrap();
+            pjg_encode_ac_high(&g_geom, &mut g_coeffs, &g_set, &mut enc3, cmp).unwrap();
+            pjg_encode_zdst_low(&g_geom, &g_coeffs, &mut enc3, cmp).unwrap();
+            pjg_encode_ac_low(&g_geom, &mut g_coeffs, &g_set, &mut enc3, cmp).unwrap();
+            pjg_encode_dc(&g_geom, &g_coeffs, &g_set, &mut enc3, cmp).unwrap();
+        }
+        encode_equiprobable_bit(&mut enc3, 1).unwrap(); // has_grbg = 1 with no stop symbol (256)
+        let mut pjg_fail = b"JS\x19".to_vec();
+        pjg_fail.extend_from_slice(&enc3.finalize().unwrap());
+        let mut reader3 = ByteReader::new(&pjg_fail[2..]);
+        let mut uctx3 = CodecContext::new(&CodecOptions::default());
+        let mut warnings3 = WarningState::default();
+        assert!(unpack_pjg(
+            &mut reader3,
+            &mut uctx3.bufs,
+            &mut uctx3.geom,
+            &mut uctx3.scan,
+            &mut uctx3.coeffs,
+            &mut uctx3.settings,
+            &mut warnings3
+        )
+        .is_err());
+        assert!(uctx3.coeffs.colldata[0].is_empty());
+        assert!(uctx3.coeffs.colldata[1].is_empty());
+        assert!(uctx3.coeffs.zdstdata[0].is_empty());
+        assert!(!uctx3.coeffs.zdist_valid);
     }
 }

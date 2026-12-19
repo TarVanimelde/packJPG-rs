@@ -356,9 +356,9 @@ fn core_codec_regressions_solid_trailer_dqt16_custom_and_markers() {
         0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
         0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0xFF, 0xC4, 0x00, 0x16, 0x10, 0x01,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02,
-        0x00, 0x01, 0x00,
+        0xFF, 0xC4, 0x00, 0x15, 0x10, 0x01,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+        0x00, 0x00,
         0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
         0x3F,
         0xFF, 0xD9,
@@ -749,4 +749,209 @@ fn convert_verified_discard_meta_and_custom_settings_regressions() {
         convert_verified(&custom_pjg, &CodecOptions::default()).expect("verified custom decompress");
     assert_eq!(res_custom_d.output, base);
 }
+
+#[test]
+fn t81_and_j_hardening_regressions() {
+    use packjpg::jpeg_codec::{jpg_parse_dht_counts, jpg_parse_jfif};
+    use packjpg::{convert_verified, CodecOptions, ErrorTolerance};
+
+    let strict = CodecOptions::default();
+    let permissive = CodecOptions {
+        error_tolerance: ErrorTolerance::Permissive,
+        ..CodecOptions::default()
+    };
+    let dm = CodecOptions {
+        discard_meta: true,
+        ..CodecOptions::default()
+    };
+
+    // T81-1: valid progressive DC Al=13 -> Al=0 (DC=-1024) round-trips in strict mode; Al=14 rejected
+    let mut al13 = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    al13.extend(std::iter::repeat_n(1u8, 64));
+    al13.extend_from_slice(&[
+        0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        // DC table 0: '0' -> sym 0, '10' -> sym 1
+        0xFF, 0xC4, 0x00, 0x15, 0x00,
+        1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01,
+        // AC table 0: '0' -> EOB0
+        0xFF, 0xC4, 0x00, 0x14, 0x10,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        // Initial DC scan: Ah=0, Al=13, val=-1 ('10' + '0' -> 0x9F)
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x0D, 0x9F,
+    ]);
+    for al in (0u8..13).rev() {
+        let ah = al + 1;
+        let bit_byte = if al >= 10 { 0xFF } else { 0x7F };
+        al13.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, (ah << 4) | al]);
+        if bit_byte == 0xFF {
+            al13.extend_from_slice(&[0xFF, 0x00]);
+        } else {
+            al13.push(bit_byte);
+        }
+    }
+    al13.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x00, 0x7F, 0xFF, 0xD9]);
+    let al13_res = convert_verified(&al13, &strict).expect("T81-1 Al=13 roundtrip");
+    assert!(al13_res.warning.is_none());
+
+    // T81-2: sparse {EOB0, EOB2} encoding EOB0+EOB0 passes strict; dense {EOB0, EOB1} still warns
+    let make_eob_pair = |sym1: u8| {
+        let mut v = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        v.extend(std::iter::repeat_n(8u8, 64));
+        v.extend_from_slice(&[
+            0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3F,
+            0xFF, 0xC4, 0x00, 0x15, 0x10, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, sym1,
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x00, 0x3F,
+            0xFF, 0xD9,
+        ]);
+        v
+    };
+    let sparse_ok = convert_verified(&make_eob_pair(0x20), &strict).expect("T81-2 sparse strict");
+    assert!(sparse_ok.warning.is_none());
+    assert!(convert(&make_eob_pair(0x10), &strict).is_err());
+    let dense_warn = convert_with_details(&make_eob_pair(0x10), &permissive).unwrap();
+    assert_eq!(
+        dense_warn.warning.as_deref(),
+        Some("reconstruction of inefficient coding not supported")
+    );
+
+    // T81-3: DQT redefined between scans preserves Q=1 for DC=500; DQT only after scan 0 fails
+    let mut dqt_redef = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    dqt_redef.extend(std::iter::repeat_n(1u8, 64));
+    dqt_redef.extend_from_slice(&[
+        0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x7D, 0x3F,
+        0xFF, 0xDB, 0x00, 0x43, 0x00,
+    ]);
+    dqt_redef.extend(std::iter::repeat_n(255u8, 64));
+    dqt_redef.extend_from_slice(&[
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x00, 0x7F,
+        0xFF, 0xD9,
+    ]);
+    assert!(convert_verified(&dqt_redef, &strict).is_ok());
+
+    let mut dqt_after = vec![
+        0xFF, 0xD8,
+        0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x7F,
+        0xFF, 0xDB, 0x00, 0x43, 0x00,
+    ];
+    dqt_after.extend(std::iter::repeat_n(16u8, 64));
+    dqt_after.extend_from_slice(&[
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x00, 0x7F,
+        0xFF, 0xD9,
+    ]);
+    assert!(convert(&dqt_after, &permissive).is_err());
+
+    // T81-4: unused DAC marker accepted in strict mode; odd-length DAC rejected
+    let mut with_dac = make_minimal_jpeg();
+    with_dac.splice(2..2, [0xFF, 0xCC, 0x00, 0x04, 0x00, 0x10]);
+    assert!(convert_verified(&with_dac, &strict).unwrap().warning.is_none());
+    let mut bad_dac = make_minimal_jpeg();
+    bad_dac.splice(2..2, [0xFF, 0xCC, 0x00, 0x03, 0x00]);
+    assert!(convert(&bad_dac, &permissive).is_err());
+
+    // T81-5: >10 blocks/MCU interleaved SOS, out-of-order SOS, and all-1s DHT rejected
+    let mut bad_mcu = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    bad_mcu.extend(std::iter::repeat_n(16u8, 64));
+    bad_mcu.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03,
+        0x01, 0x22, 0x00, 0x02, 0x22, 0x00, 0x03, 0x22, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3F, 0x00,
+        0x00, 0x00, 0xFF, 0xD9,
+    ]);
+    assert!(convert(&bad_mcu, &permissive).is_err());
+
+    let mut bad_order = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    bad_order.extend(std::iter::repeat_n(16u8, 64));
+    bad_order.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03,
+        0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x03, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        0x00, 0xFF, 0xD9,
+    ]);
+    assert!(convert(&bad_order, &permissive).is_err());
+
+    assert_eq!(jpg_parse_dht_counts(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+    assert_eq!(jpg_parse_dht_counts(&[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2]), None);
+    assert_eq!(
+        jpg_parse_dht_counts(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255]),
+        Some(256)
+    );
+
+    // J-1: forbidden 0xFF 0x00 / 0x01 / 0xFF rejected by jpg_parse_jfif and decompress (both modes)
+    let base_jpg = make_minimal_jpeg();
+    for m in [0x00u8, 0x01, 0xFF] {
+        let mut g = packjpg::context::ImageGeometry::default();
+        let mut s = packjpg::context::ScanParams::default();
+        let mut w = WarningState::default();
+        assert!(jpg_parse_jfif(&mut g, &mut s, None, &mut w, &[0xFF, m, 0x00, 0x02], true, StageId::UnpackPjg).is_err());
+        assert!(jpg_parse_jfif(&mut g, &mut s, None, &mut w, &[0xFF, m, 0x00, 0x02], false, StageId::DecodeJpeg).is_err());
+
+        let mut ctx = CodecContext::new(&strict);
+        let mut r = ByteReader::new(&base_jpg[2..]);
+        read_jpeg(&mut r, &mut ctx.bufs, &mut ctx.geom, &mut ctx.scan, &mut ctx.coeffs, &mut ctx.settings, &mut w).unwrap();
+        let mut hdr = vec![0xFF, m, 0x00, 0x02];
+        hdr.extend_from_slice(&ctx.bufs.hdrdata);
+        ctx.bufs.hdrdata = hdr;
+        check_value_range(&ctx.geom, &ctx.coeffs).unwrap();
+        calc_zdst_lists(&ctx.geom, &mut ctx.coeffs);
+        let mut pjg = Vec::new();
+        pack_pjg(&mut ctx.bufs, &ctx.geom, &mut ctx.coeffs, &ctx.settings, &mut pjg).unwrap();
+        assert!(decompress(&pjg, &strict).is_err());
+        assert!(decompress(&pjg, &dm).is_err());
+    }
+
+    // J-2: LEADING_RST_SENTINEL stays scoped to its own scan in merge_jpeg
+    for (s0, s1) in [
+        (&[0x7Fu8][..], &[0xFFu8, 0xD0, 0x7E][..]),
+        (&[0xFFu8, 0xD0, 0x7F][..], &[0xFFu8, 0xD0, 0x7E][..]),
+    ] {
+        let mut j2 = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        j2.extend(std::iter::repeat_n(16u8, 64));
+        j2.extend_from_slice(&[
+            0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        j2.extend_from_slice(s0);
+        j2.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x00]);
+        j2.extend_from_slice(s1);
+        j2.extend_from_slice(&[0xFF, 0xD9]);
+        let mut ctx = CodecContext::new(&permissive);
+        let mut w = WarningState::default();
+        let mut r = ByteReader::new(&j2[2..]);
+        read_jpeg(&mut r, &mut ctx.bufs, &mut ctx.geom, &mut ctx.scan, &mut ctx.coeffs, &mut ctx.settings, &mut w).unwrap();
+        let mut merged = Vec::new();
+        merge_jpeg(&ctx.bufs, &mut merged).unwrap();
+        assert_eq!(merged, j2);
+    }
+
+    // J-5: jpg_setup_imginfo resets ImageGeometry on reuse
+    let mut hdr1 = vec![0xFF, 0xDB, 0x00, 0x43, 0x00];
+    hdr1.extend(std::iter::repeat_n(16u8, 64));
+    hdr1.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x22, 0x00]);
+    let hdr_no_dqt = [0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00];
+    let mut hdr_1x1 = vec![0xFF, 0xDB, 0x00, 0x43, 0x00];
+    hdr_1x1.extend(std::iter::repeat_n(16u8, 64));
+    hdr_1x1.extend_from_slice(&hdr_no_dqt);
+    let mut rctx = CodecContext::new(&strict);
+    let mut rw = WarningState::default();
+    jpg_setup_imginfo(&hdr1, 10, 100, &mut rctx.geom, &mut rctx.scan, &mut rctx.coeffs, &mut rctx.settings, &mut rw, false, StageId::ReadJpeg).unwrap();
+    assert_eq!((rctx.geom.max_h_samp, rctx.geom.max_v_samp), (2, 2));
+    assert!(jpg_setup_imginfo(&hdr_no_dqt, 10, 100, &mut rctx.geom, &mut rctx.scan, &mut rctx.coeffs, &mut rctx.settings, &mut rw, false, StageId::ReadJpeg).is_err());
+    jpg_setup_imginfo(&hdr_1x1, 10, 100, &mut rctx.geom, &mut rctx.scan, &mut rctx.coeffs, &mut rctx.settings, &mut rw, false, StageId::ReadJpeg).unwrap();
+    assert_eq!((rctx.geom.max_h_samp, rctx.geom.max_v_samp), (1, 1));
+}
+
 

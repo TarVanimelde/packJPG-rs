@@ -84,5 +84,5 @@ cp \
   "${REPO_ROOT}/COPYING" \
   "${OUT_DIR}/"
 
-rm -f "${RAW_WASM}"
+rm -f "${RAW_WASM}" "${OUT_DIR}/packjpg_bg.wasm.d.ts"
 echo "WASM artifacts ready in ${OUT_DIR}: packjpg.js ($(wc -c < "${OUT_DIR}/packjpg.js") B), packjpg.wasm ($(wc -c < "${FINAL_WASM}") B)"

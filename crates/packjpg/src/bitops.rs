@@ -394,14 +394,19 @@ impl BitWriter {
 
     #[inline(always)]
     pub fn num_bytes_written(&self) -> usize {
-        self.bytes.len() + usize::from(self.bits_used / 8)
+        if self.overflowed {
+            self.bytes.len()
+        } else {
+            self.bytes.len() + usize::from(self.bits_used / 8)
+        }
     }
 
     #[cold]
     #[inline(never)]
     fn push_u64(&mut self, word: u64) -> bool {
-        if self.bytes.len().saturating_add(8) > self.max_bytes {
+        if self.overflowed || self.bytes.len().saturating_add(8) > self.max_bytes {
             self.overflowed = true;
+            self.bits_used = 0xFF;
             return false;
         }
         if self.bytes.capacity() - self.bytes.len() < 8 {
@@ -412,6 +417,7 @@ impl BitWriter {
             {
                 self.oom = true;
                 self.overflowed = true;
+                self.bits_used = 0xFF;
                 return false;
             }
         }
@@ -419,11 +425,33 @@ impl BitWriter {
         true
     }
 
+    #[cold]
+    #[inline(never)]
+    fn flush_and_append(&mut self, v: u64, n: u32) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        let used = u32::from(self.bits_used);
+        let hi = 64 - used;
+        let rem = used + n - 64;
+        let word = (self.bit_buf << hi) | (v >> rem);
+        if !self.push_u64(word) {
+            return false;
+        }
+        self.bit_buf = if rem == 0 {
+            0
+        } else {
+            v & ((1u64 << rem) - 1)
+        };
+        self.bits_used = rem as u8;
+        true
+    }
+
     /// Writes the lowest `num_bits` bits of `val` (MSB-first, `num_bits <= 16`).
     #[inline(always)]
     pub fn write_u16(&mut self, val: u16, num_bits: usize) -> bool {
         if num_bits == 0 {
-            return true;
+            return !self.overflowed;
         }
         if num_bits > 16 {
             return false;
@@ -441,26 +469,13 @@ impl BitWriter {
             self.bits_used = (used + n) as u8;
             return true;
         }
-
-        let hi = 64 - used;
-        let rem = used + n - 64;
-        let word = (self.bit_buf << hi) | (v >> rem);
-        if !self.push_u64(word) {
-            return false;
-        }
-        self.bit_buf = if rem == 0 {
-            0
-        } else {
-            v & ((1u64 << rem) - 1)
-        };
-        self.bits_used = rem as u8;
-        true
+        self.flush_and_append(v, n)
     }
 
     #[inline(always)]
     pub fn write_u32(&mut self, val: u32, num_bits: u32) -> bool {
         if num_bits == 0 {
-            return true;
+            return !self.overflowed;
         }
         if num_bits > 32 {
             return false;
@@ -479,25 +494,12 @@ impl BitWriter {
         debug_assert!(num_bits == 32 || val < (1u32 << num_bits));
         let v = u64::from(val);
         let used = u32::from(self.bits_used);
-        let new_used = used + num_bits;
-        if new_used < 64 {
+        if used + num_bits < 64 {
             self.bit_buf = (self.bit_buf << num_bits) | v;
-            self.bits_used = new_used as u8;
+            self.bits_used = (used + num_bits) as u8;
             return true;
         }
-        let hi = 64 - used;
-        let rem = new_used - 64;
-        let word = (self.bit_buf << hi) | (v >> rem);
-        if !self.push_u64(word) {
-            return false;
-        }
-        self.bit_buf = if rem == 0 {
-            0
-        } else {
-            v & ((1u64 << rem) - 1)
-        };
-        self.bits_used = rem as u8;
-        true
+        self.flush_and_append(v, num_bits)
     }
 
     #[inline(always)]
@@ -509,13 +511,7 @@ impl BitWriter {
             self.bits_used = (used + 1) as u8;
             return true;
         }
-        let word = (self.bit_buf << 1) | b;
-        if !self.push_u64(word) {
-            return false;
-        }
-        self.bit_buf = 0;
-        self.bits_used = 0;
-        true
+        self.flush_and_append(b, 1)
     }
 
     #[inline]
@@ -544,6 +540,7 @@ impl BitWriter {
 
         if self.bytes.len().saturating_add(nbytes) > self.max_bytes {
             self.overflowed = true;
+            self.bits_used = 0xFF;
             return false;
         }
         if self.bytes.capacity() - self.bytes.len() < nbytes {
@@ -554,6 +551,7 @@ impl BitWriter {
             {
                 self.oom = true;
                 self.overflowed = true;
+                self.bits_used = 0xFF;
                 return false;
             }
         }
@@ -960,5 +958,21 @@ mod tests {
         assert!(!bw4.write_u32(0, 256));
         assert!(bw4.pad());
         assert_eq!(bw4.into_bytes(), Some(Vec::new()));
+
+        // PA-4: all write fast paths return false once overflowed is set
+        let mut bw_sticky = BitWriter::new(0, 8);
+        assert!(bw_sticky.write_u32(0x1122_3344, 32));
+        assert!(bw_sticky.write_u32(0x5566_7788, 32));
+        assert!(bw_sticky.write_bit(1));
+        assert!(!bw_sticky.pad());
+        assert!(bw_sticky.overflowed());
+        assert_eq!(bw_sticky.num_bytes_written(), 8);
+        assert!(!bw_sticky.write_bit(0));
+        assert!(!bw_sticky.write_u16(0, 0));
+        assert!(!bw_sticky.write_u16(1, 1));
+        assert!(!bw_sticky.write_u32(0, 0));
+        assert!(!bw_sticky.write_u32(1, 1));
+        assert!(!bw_sticky.write_u32_clean(1, 1));
+        assert!(bw_sticky.into_bytes().is_none());
     }
 }

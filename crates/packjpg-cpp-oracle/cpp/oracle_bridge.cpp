@@ -13,9 +13,13 @@
 namespace {
 
 int run_oracle_ctx(
-    CodecContext& ctx,
     const std::uint8_t* in_ptr,
     std::size_t in_len,
+    bool discard_meta,
+    int err_tol,
+    bool auto_set,
+    const std::uint8_t* nois_trs_4,
+    const std::uint8_t* segm_cnt_4,
     std::uint8_t** out_ptr,
     std::size_t* out_len,
     int* out_errlevel,
@@ -39,6 +43,18 @@ int run_oracle_ctx(
         if (in_ptr == nullptr || in_len < 2) {
             set_err("input buffer too small", 2);
             return 0;
+        }
+
+        CodecContext ctx;
+        ctx.disc_meta = discard_meta;
+        ctx.err_tol = std::clamp(err_tol, 1, 2);
+        ctx.auto_set = auto_set;
+        ctx.action = A_COMPRESS;
+        if (!auto_set) {
+            for (int i = 0; i < 4; ++i) {
+                ctx.nois_trs[i] = nois_trs_4[i];
+                ctx.segm_cnt[i] = segm_cnt_4[i];
+            }
         }
 
         ctx.str_in = std::make_unique<MemoryReader>(in_ptr, in_len);
@@ -75,18 +91,20 @@ int run_oracle_ctx(
             return 0;
         }
 
-        std::vector<std::uint8_t> data = mem_out_ptr->take_data();
-        const std::size_t sz = data.size();
-        std::uint8_t* raw = static_cast<std::uint8_t*>(std::malloc(sz > 0 ? sz : 1));
-        if (!raw) {
-            set_err(kMemErrMsg, 2);
-            return 0;
+        if (out_ptr) {
+            std::vector<std::uint8_t> data = mem_out_ptr->take_data();
+            const std::size_t sz = data.size();
+            std::uint8_t* raw = static_cast<std::uint8_t*>(std::malloc(sz > 0 ? sz : 1));
+            if (!raw) {
+                set_err(kMemErrMsg, 2);
+                return 0;
+            }
+            if (sz > 0) {
+                std::memcpy(raw, data.data(), sz);
+            }
+            *out_ptr = raw;
+            if (out_len) *out_len = sz;
         }
-        if (sz > 0) {
-            std::memcpy(raw, data.data(), sz);
-        }
-        if (out_ptr) *out_ptr = raw;
-        if (out_len) *out_len = sz;
         return 1;
     } catch (const std::bad_alloc&) {
         set_err(kMemErrMsg, 2);
@@ -114,12 +132,19 @@ int oracle_convert(
     int* out_errlevel,
     char* err_buf,
     std::size_t err_buf_len) {
-    CodecContext ctx;
-    ctx.disc_meta = (discard_meta != 0);
-    ctx.err_tol = std::clamp(err_tol, 1, 2);
-    ctx.auto_set = true;
-    ctx.action = A_COMPRESS;
-    return run_oracle_ctx(ctx, in_ptr, in_len, out_ptr, out_len, out_errlevel, err_buf, err_buf_len);
+    return run_oracle_ctx(
+        in_ptr,
+        in_len,
+        discard_meta != 0,
+        err_tol,
+        true,
+        nullptr,
+        nullptr,
+        out_ptr,
+        out_len,
+        out_errlevel,
+        err_buf,
+        err_buf_len);
 }
 
 int oracle_compress_custom(
@@ -143,6 +168,9 @@ int oracle_compress_custom(
     if (out_errlevel) {
         *out_errlevel = 2;
     }
+    if (err_buf && err_buf_len > 0) {
+        err_buf[0] = '\0';
+    }
     if (!nois_trs_4 || !segm_cnt_4) {
         if (err_buf && err_buf_len > 0) {
             std::snprintf(err_buf, err_buf_len, "null compression settings pointer");
@@ -164,16 +192,19 @@ int oracle_compress_custom(
         return 0;
     }
 
-    CodecContext ctx;
-    ctx.disc_meta = (discard_meta != 0);
-    ctx.err_tol = std::clamp(err_tol, 1, 2);
-    ctx.auto_set = false;
-    ctx.action = A_COMPRESS;
-    for (int i = 0; i < 4; ++i) {
-        ctx.nois_trs[i] = nois_trs_4[i];
-        ctx.segm_cnt[i] = segm_cnt_4[i];
-    }
-    return run_oracle_ctx(ctx, in_ptr, in_len, out_ptr, out_len, out_errlevel, err_buf, err_buf_len);
+    return run_oracle_ctx(
+        in_ptr,
+        in_len,
+        discard_meta != 0,
+        err_tol,
+        false,
+        nois_trs_4,
+        segm_cnt_4,
+        out_ptr,
+        out_len,
+        out_errlevel,
+        err_buf,
+        err_buf_len);
 }
 
 void oracle_free(std::uint8_t* ptr) {

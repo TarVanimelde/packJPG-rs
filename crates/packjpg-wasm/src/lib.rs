@@ -13,6 +13,11 @@ fn copy_input(input: &js_sys::Uint8Array) -> Result<Vec<u8>, JsError> {
     buf.try_reserve_exact(len)
         .map_err(|_| JsError::new("out of memory error"))?;
     buf.resize(len, 0);
+    if usize::try_from(input.length()).ok() != Some(len) {
+        return Err(JsError::new(
+            "input buffer changed size or was detached during allocation",
+        ));
+    }
     input.copy_to(&mut buf);
     Ok(buf)
 }

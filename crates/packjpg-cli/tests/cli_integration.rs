@@ -500,3 +500,220 @@ fn nonexist_dotdot_conflict_and_same_path_rejected() {
         assert!(fs::symlink_metadata(&s_pjg).unwrap().file_type().is_symlink());
     }
 }
+
+#[test]
+fn double_dot_ext_and_nonexist_dotdot_out_dir_work_cleanly() {
+    let tmp = TempDir::new("dotdot_ext_out");
+    let jpg = minimal_grayscale_jpeg();
+
+    // C-1: ..jpg / ..jpeg / ..pjg map to ..pjg / ..jpg (never parent dir '..')
+    let dd_dir = tmp.path().join("dd");
+    fs::create_dir_all(&dd_dir).unwrap();
+    let dd_jpg = dd_dir.join("..jpg");
+    let dd_pjg = dd_dir.join("..pjg");
+    fs::write(&dd_jpg, &jpg).unwrap();
+
+    let comp = Command::new(bin_path()).arg(&dd_jpg).output().unwrap();
+    assert!(
+        comp.status.success(),
+        "..jpg compress failed: {}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+    assert!(dd_pjg.is_file());
+
+    fs::remove_file(&dd_jpg).unwrap();
+    let decomp = Command::new(bin_path()).arg(&dd_pjg).output().unwrap();
+    assert!(
+        decomp.status.success(),
+        "..pjg decompress failed: {}",
+        String::from_utf8_lossy(&decomp.stderr)
+    );
+    assert_eq!(fs::read(&dd_jpg).unwrap(), jpg);
+
+    // Also works with non-existent -out dir
+    let dd_out = tmp.path().join("dd_out");
+    let comp_out = Command::new(bin_path())
+        .args(["-out"])
+        .arg(&dd_out)
+        .arg(&dd_jpg)
+        .output()
+        .unwrap();
+    assert!(
+        comp_out.status.success(),
+        "..jpg -out failed: {}",
+        String::from_utf8_lossy(&comp_out.stderr)
+    );
+    assert!(dd_out.join("..pjg").is_file());
+
+    // C-2: -r -out photos/nonexist/../packed skips existing photos/packed and creates no spurious nonexist/
+    let photos = tmp.path().join("photos");
+    let packed = photos.join("packed");
+    fs::create_dir_all(&packed).unwrap();
+    fs::write(photos.join("one.jpg"), &jpg).unwrap();
+    assert!(Command::new(bin_path())
+        .args(["-r", "-out"])
+        .arg(&packed)
+        .arg(&photos)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::remove_file(photos.join("one.jpg")).unwrap();
+
+    let tricky_packed = photos.join("nonexist").join("..").join("packed");
+    let r2 = Command::new(bin_path())
+        .args(["-r", "-o", "-out"])
+        .arg(&tricky_packed)
+        .arg(&photos)
+        .output()
+        .unwrap();
+    assert!(
+        !photos.join("nonexist").exists(),
+        "spurious nonexist directory created"
+    );
+    assert!(
+        !packed.join("packed").exists(),
+        "failed to exclude non-canonical out_dir from recursive walk"
+    );
+    assert_eq!(r2.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r2.stderr).contains("no supported image files found"));
+
+    // C-4: non-recursive -out dir/nonexist2/../out2 creates out2/ without creating nonexist2/
+    let side_out = tmp.path().join("nonexist2").join("..").join("out2");
+    let r3 = Command::new(bin_path())
+        .args(["-out"])
+        .arg(&side_out)
+        .arg(&dd_jpg)
+        .output()
+        .unwrap();
+    assert!(
+        r3.status.success(),
+        "nonexist2/../out2 failed: {}",
+        String::from_utf8_lossy(&r3.stderr)
+    );
+    assert!(!tmp.path().join("nonexist2").exists());
+    assert!(tmp.path().join("out2").join("..pjg").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn overwrite_masks_special_mode_bits_and_j_keeps_dangling_symlink() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = TempDir::new("mode_j_sym");
+    let jpg = minimal_grayscale_jpeg();
+
+    // C-3: special mode bits (0o2644 setgid) are masked to 0o644 on -o overwrite
+    let in_jpg = tmp.path().join("sgid.jpg");
+    let out_pjg = tmp.path().join("sgid.pjg");
+    fs::write(&in_jpg, &jpg).unwrap();
+    fs::write(&out_pjg, b"old").unwrap();
+    fs::set_permissions(&out_pjg, fs::Permissions::from_mode(0o2644)).unwrap();
+
+    let run = Command::new(bin_path())
+        .args(["-o"])
+        .arg(&in_jpg)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "sgid overwrite failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let mode = fs::metadata(&out_pjg).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o644, "expected special mode bits masked, got {mode:o}");
+
+    // C-5: dangling symlink named "2" after -j is treated as an input path, not thread count
+    let j_dir = tmp.path().join("j_dangling");
+    fs::create_dir_all(&j_dir).unwrap();
+    symlink("/nonexistent/target.jpg", j_dir.join("2")).unwrap();
+    fs::write(j_dir.join("a.jpg"), &jpg).unwrap();
+    let j_run = Command::new(bin_path())
+        .current_dir(&j_dir)
+        .args(["-j", "2", "a.jpg"])
+        .output()
+        .unwrap();
+    assert_eq!(j_run.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&j_run.stderr).contains("cannot access '2'"),
+        "expected dangling symlink '2' to be treated as input, got: {}",
+        String::from_utf8_lossy(&j_run.stderr)
+    );
+}
+
+#[test]
+fn collisions_mismatched_contents_empty_inputs_and_inline_flags() {
+    let tmp = TempDir::new("cli_gaps");
+    let jpg = minimal_grayscale_jpeg();
+    let pjg = packjpg::compress(&jpg, &packjpg::CodecOptions::default()).unwrap();
+
+    // 1. a.jpg + a.jpeg collide on a.pjg
+    let d1 = tmp.path().join("ext_coll");
+    fs::create_dir_all(&d1).unwrap();
+    fs::write(d1.join("a.jpg"), &jpg).unwrap();
+    fs::write(d1.join("a.jpeg"), &jpg).unwrap();
+    let ext_coll = Command::new(bin_path())
+        .args(["-r"])
+        .arg(&d1)
+        .output()
+        .unwrap();
+    assert_eq!(ext_coll.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&ext_coll.stderr).contains("output collision"));
+
+    // 2. Duplicate CLI input collides cleanly
+    let dup = Command::new(bin_path())
+        .args(["-o"])
+        .arg(d1.join("a.jpg"))
+        .arg(d1.join("a.jpg"))
+        .output()
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&dup.stderr).contains("output collision"));
+
+    // 3. Content disagrees with extension (.jpg holding PJG bytes -> .jpg.jpg)
+    let mismatch_dir = tmp.path().join("mismatch");
+    fs::create_dir_all(&mismatch_dir).unwrap();
+    let fake_jpg = mismatch_dir.join("actually.jpg");
+    fs::write(&fake_jpg, &pjg).unwrap();
+    let mm = Command::new(bin_path()).arg(&fake_jpg).output().unwrap();
+    assert!(
+        mm.status.success(),
+        "mismatch failed: {}",
+        String::from_utf8_lossy(&mm.stderr)
+    );
+    assert_eq!(fs::read(mismatch_dir.join("actually.jpg.jpg")).unwrap(), jpg);
+
+    // 4. Empty, 1-byte, and unknown-format inputs fail cleanly with exit 1
+    for (name, bytes) in [
+        ("empty.jpg", &[][..]),
+        ("one.jpg", &[0xFF][..]),
+        ("png.jpg", b"\x89PNG\r\n\x1a\n"),
+    ] {
+        let p = tmp.path().join(name);
+        fs::write(&p, bytes).unwrap();
+        let r = Command::new(bin_path()).arg(&p).output().unwrap();
+        assert_eq!(r.status.code(), Some(1), "expected rc 1 for {name}");
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains("unknown"),
+            "unexpected stderr for {name}: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+
+    // 5. -j0, --jobs=2, --out= work inline
+    let inline_out = tmp.path().join("inline_out");
+    let mut out_arg = std::ffi::OsString::from("--out=");
+    out_arg.push(&inline_out);
+    let r_inline = Command::new(bin_path())
+        .args(["-j0", "--jobs=2"])
+        .arg(out_arg)
+        .arg(d1.join("a.jpg"))
+        .output()
+        .unwrap();
+    assert!(
+        r_inline.status.success(),
+        "inline flags failed: {}",
+        String::from_utf8_lossy(&r_inline.stderr)
+    );
+    assert!(inline_out.join("a.pjg").is_file());
+}

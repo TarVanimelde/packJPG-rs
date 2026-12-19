@@ -10,12 +10,16 @@
       "types": "./packjpg-sdk.d.ts",
       "default": "./packjpg-sdk.mjs"
     },
-    "./wasm": "./packjpg.js"
+    "./wasm": {
+      "types": "./packjpg.d.ts",
+      "default": "./packjpg.js"
+    }
   },
   "files": [
     "packjpg-sdk.mjs",
     "packjpg-sdk.d.ts",
     "packjpg.js",
+    "packjpg.d.ts",
     "packjpg.wasm",
     "README.md",
     "LICENSE",

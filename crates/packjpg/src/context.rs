@@ -90,6 +90,7 @@ impl Default for HuffTree {
 pub struct DecodeHuffTables {
     pub trees: [[HuffTree; 4]; 2],
     pub max_eobrun: [[u16; 4]; 2],
+    pub eob_mask: [u16; 4],
     pub htset: [[bool; 4]; 2],
 }
 
@@ -105,6 +106,7 @@ pub struct JpegBuffers {
     pub huffdata: Vec<u8>,
     pub grbgdata: Vec<u8>,
     pub rstp: Vec<u32>,
+    pub scan_rst_end: Vec<u32>,
     pub scnp: Vec<u32>,
     pub rst_err: Vec<u8>,
     pub has_rst_err: bool,
@@ -120,6 +122,7 @@ impl Default for JpegBuffers {
             huffdata: Vec::new(),
             grbgdata: Vec::new(),
             rstp: Vec::new(),
+            scan_rst_end: Vec::new(),
             scnp: Vec::new(),
             rst_err: Vec::new(),
             has_rst_err: false,
@@ -133,6 +136,7 @@ impl Default for JpegBuffers {
 #[derive(Debug, Clone)]
 pub struct ImageGeometry {
     pub qtables: [[u16; 64]; 4],
+    pub cmp_qtables: Vec<u16>,
     pub cmpnfo: [ComponentInfo; 4],
     pub cmpc: usize,
     pub imgwidth: usize,
@@ -151,6 +155,7 @@ impl Default for ImageGeometry {
     fn default() -> Self {
         Self {
             qtables: [[0; 64]; 4],
+            cmp_qtables: Vec::new(),
             cmpnfo: std::array::from_fn(|_| ComponentInfo::default()),
             cmpc: 0,
             imgwidth: 0,
@@ -166,13 +171,16 @@ impl Default for ImageGeometry {
 }
 
 impl ImageGeometry {
-    #[inline(always)]
+    #[inline(never)]
     pub fn quant(&self, cmp: usize, bp: usize) -> u16 {
-        let qidx = self.cmpnfo[cmp].qtable_idx.unwrap_or(0) as usize;
-        self.qtables[qidx][bp]
+        if !self.cmp_qtables.is_empty() {
+            self.cmp_qtables[cmp * 64 + bp]
+        } else {
+            let qidx = self.cmpnfo[cmp].qtable_idx.unwrap_or(0) as usize;
+            self.qtables[qidx][bp]
+        }
     }
 
-    #[inline(always)]
     pub fn max_v(&self, cmp: usize, bp: usize) -> i32 {
         max_v(self.quant(cmp, bp), bp)
     }

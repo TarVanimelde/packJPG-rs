@@ -129,6 +129,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
@@ -225,8 +226,11 @@ jobs:
           console.log('Node.js SDK smoke round-trip PASSED');
           JS
 
+      - name: Clippy (packjpg-wasm on wasm32)
+        run: cargo clippy -p packjpg-wasm --target wasm32-unknown-unknown -- -D warnings
+
       - name: Run packjpg-wasm-demo verification suite against fresh WASM build
         run: |
           set -euo pipefail
-          cp target/wasm-pkg/packjpg.js target/wasm-pkg/packjpg.wasm .ci-deps/packjpg-wasm-demo/
+          cp target/wasm-pkg/packjpg.js target/wasm-pkg/packjpg.wasm target/wasm-pkg/packjpg-sdk.mjs target/wasm-pkg/packjpg-sdk.d.ts .ci-deps/packjpg-wasm-demo/
           npm --prefix .ci-deps/packjpg-wasm-demo test

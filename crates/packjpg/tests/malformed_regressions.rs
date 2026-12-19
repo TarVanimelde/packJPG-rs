@@ -340,8 +340,8 @@ fn adversarial_jpeg_and_pjg_hardening() {
     let bad_sos_params: &[[u8; 3]] = &[
         [0x05, 0x01, 0x00], // Ss > Se
         [0x00, 0x3F, 0x00], // progressive Ss==0 && Se==63
-        [0x01, 0x3F, 0xC0], // Ah = 12
-        [0x01, 0x3F, 0x0C], // Al = 12
+        [0x01, 0x3F, 0xE0], // Ah = 14
+        [0x01, 0x3F, 0x0E], // Al = 14
         [0x01, 0x3F, 0x12], // Al > Ah (Ah=1, Al=2)
     ];
     for &tail in bad_sos_params {
