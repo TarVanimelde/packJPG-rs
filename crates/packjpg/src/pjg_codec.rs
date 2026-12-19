@@ -10,7 +10,7 @@ use crate::context::{
 };
 use crate::error::{CodecError, StageId, WarningState};
 use crate::jpeg_codec::{
-    jpg_parse_dht_counts, jpg_rebuild_header_with_stage, jpg_setup_imginfo,
+    jpg_parse_dht_counts, jpg_rebuild_header_with_stage, jpg_setup_imginfo_with_alloc,
 };
 use crate::math::{
     abs_val_i16, bit_length_u32, bit_n_i32, bitlen_1024_u32, bitlen_1024p, clamped_i32,
@@ -1946,8 +1946,30 @@ pub fn check_range_and_build_zdst(
     geom: &ImageGeometry,
     coeffs: &mut CoeffStorage,
 ) -> Result<(), CodecError> {
+    if geom.cmpc > 4 {
+        return Err(CodecError::fatal(
+            StageId::CheckValueRange,
+            "invalid component count",
+        ));
+    }
     for cmp in 0..geom.cmpc {
         let bc = geom.cmpnfo[cmp].bc;
+        let Some(total) = bc.checked_mul(64) else {
+            return Err(CodecError::fatal(
+                StageId::CheckValueRange,
+                "component block count overflow",
+            ));
+        };
+        if coeffs.colldata[cmp].len() < total
+            || coeffs.zdstdata[cmp].len() < bc
+            || coeffs.zdstxlow[cmp].len() < bc
+            || coeffs.zdstylow[cmp].len() < bc
+        {
+            return Err(CodecError::fatal(
+                StageId::CheckValueRange,
+                "coefficient buffer size mismatch",
+            ));
+        }
         check_band_range(cmp, 0, coeffs.band(cmp, 0, bc), geom.max_v(cmp, 0))?;
 
         coeffs.zdstdata[cmp][..bc].fill(0);
@@ -2037,6 +2059,8 @@ fn pack_pjg_inner(
 
     if bufs.padbit == -1 {
         bufs.padbit = 1;
+    } else if bufs.padbit != 0 && bufs.padbit != 1 {
+        return Err(CodecError::fatal(StageId::PackPjg, "invalid padbit value"));
     }
 
     let mut prefix = Vec::new();
@@ -2109,6 +2133,7 @@ fn unpack_pjg_inner(
     warnings: &mut WarningState,
     stage: StageId,
 ) -> Result<(), CodecError> {
+    let mut seen_custom = false;
     settings.auto_set = true;
 
     loop {
@@ -2119,6 +2144,13 @@ fn unpack_pjg_inner(
             ));
         };
         if hcode == 0x00 {
+            if seen_custom {
+                return Err(CodecError::fatal(
+                    stage,
+                    "duplicate custom settings in header",
+                ));
+            }
+            seen_custom = true;
             let Some(custom) = reader.read_exact_slice(8) else {
                 return Err(CodecError::fatal(
                     stage,
@@ -2207,7 +2239,7 @@ fn unpack_pjg_inner(
         }
         jpg_rebuild_header_with_stage(&mut bufs.hdrdata, stage)?;
     }
-    jpg_setup_imginfo(
+    jpg_setup_imginfo_with_alloc(
         &bufs.hdrdata,
         0,
         reader.total_len(),
@@ -2218,12 +2250,21 @@ fn unpack_pjg_inner(
         warnings,
         true,
         stage,
+        false,
     )?;
 
     for cmp in 0..geom.cmpc {
+        let bc = geom.cmpnfo[cmp].bc;
         pjg_decode_zstscan(coeffs, &mut decoder, cmp, stage)?;
+        coeffs.zdstdata[cmp] = try_zeroed_vec(bc)?;
         pjg_decode_zdst_high(geom, coeffs, &mut decoder, cmp)?;
+        let total = bc.checked_mul(64).ok_or(CodecError::OutOfMemory)?;
+        coeffs.colldata[cmp] = try_zeroed_vec(total)?;
+        coeffs.eobxhigh[cmp] = try_zeroed_vec(bc)?;
+        coeffs.eobyhigh[cmp] = try_zeroed_vec(bc)?;
         pjg_decode_ac_high(geom, coeffs, settings, &mut decoder, cmp)?;
+        coeffs.zdstxlow[cmp] = try_zeroed_vec(bc)?;
+        coeffs.zdstylow[cmp] = try_zeroed_vec(bc)?;
         pjg_decode_zdst_low(geom, coeffs, &mut decoder, cmp)?;
         pjg_decode_ac_low(geom, coeffs, settings, &mut decoder, cmp)?;
         pjg_decode_dc(geom, coeffs, settings, &mut decoder, cmp)?;

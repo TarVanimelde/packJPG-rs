@@ -8,6 +8,7 @@ pub const APP_NAME: &str = "packjpg";
 
 pub const LEADING_RST_SENTINEL: u32 = u32::MAX;
 pub const MAX_HUFF_BYTES: usize = 512 << 20;
+pub const MAX_MERGED_JPEG_BYTES: usize = MAX_HUFF_BYTES + (128 << 20);
 pub const MAX_RST_ENTRIES: usize = MAX_HUFF_BYTES / std::mem::size_of::<u32>();
 
 #[inline]

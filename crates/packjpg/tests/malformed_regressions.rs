@@ -654,3 +654,82 @@ fn read_jpeg_preserves_severe_rst_warning_over_rst_order_err() {
     );
     assert_eq!(ctx.bufs.rst_err.first().copied(), Some(255));
 }
+
+#[test]
+fn s1_s5_r9_r10_regressions() {
+    use packjpg::aricoder::{ArithmeticEncoder, FlatModelB2, ModelS};
+    use packjpg::bitops::ByteReader;
+    use packjpg::context::{CodecContext, CodecOptions};
+    use packjpg::decompress;
+    use packjpg::error::WarningState;
+    use packjpg::pjg_codec::{check_range_and_build_zdst, pack_pjg, unpack_pjg};
+
+    let strict = CodecOptions::default();
+
+    // S5: duplicate 0x00 custom-settings prefix blocks are rejected
+    let dup_custom = [
+        b'J', b'S',
+        0x00, 6, 6, 6, 6, 10, 10, 10, 10,
+        0x00, 6, 6, 6, 6, 10, 10, 10, 10,
+        25, 0x00, 0x00, 0x00,
+    ];
+    let err = decompress(&dup_custom, &strict).unwrap_err();
+    assert_eq!(err.message(), "duplicate custom settings in header");
+
+    // S1: crafted 700-byte PJG claiming 8192x8192 is rejected before buffer allocation
+    let mut hdr = vec![0xFF, 0xDB, 0x00, 0x43, 0x00, 16];
+    hdr.extend([0u8; 63]);
+    hdr.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x20, 0x00, 0x20, 0x00, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+    ]);
+    let mut enc = ArithmeticEncoder::new();
+    let mut model = ModelS::new(257, 256, 1, 255).unwrap();
+    for &b in &hdr {
+        model.encode(&mut enc, i32::from(b)).unwrap();
+        model.shift_context(i32::from(b)).unwrap();
+    }
+    model.encode(&mut enc, 256).unwrap();
+    let mut small_pjg = vec![b'J', b'S', 25];
+    small_pjg.extend(enc.finalize().unwrap());
+    small_pjg.resize(700, 0x00);
+
+    let mut ctx = CodecContext::new(&strict);
+    let mut warnings = WarningState::default();
+    let mut reader = ByteReader::new(&small_pjg[2..]);
+    let err = unpack_pjg(
+        &mut reader,
+        &mut ctx.bufs,
+        &mut ctx.geom,
+        &mut ctx.scan,
+        &mut ctx.coeffs,
+        &mut ctx.settings,
+        &mut warnings,
+    )
+    .unwrap_err();
+    assert_eq!(err.message(), "image dimensions exceed maximum supported size");
+    assert!(ctx.coeffs.colldata[0].is_empty());
+
+    // R9: FlatModelB2::new rejects dim0 > 65_536
+    assert!(FlatModelB2::new(65_537, 255).is_err());
+
+    // R10: check_range_and_build_zdst rejects unsized buffers cleanly; pack_pjg rejects bad padbit
+    let mut empty_ctx = CodecContext::new(&strict);
+    empty_ctx.geom.cmpc = 1;
+    empty_ctx.geom.cmpnfo[0].bc = 1;
+    assert!(check_range_and_build_zdst(&empty_ctx.geom, &mut empty_ctx.coeffs).is_err());
+
+    let mut bad_pad_ctx = CodecContext::new(&strict);
+    bad_pad_ctx.bufs.padbit = -2;
+    let mut out = Vec::new();
+    assert!(pack_pjg(
+        &mut bad_pad_ctx.bufs,
+        &bad_pad_ctx.geom,
+        &mut bad_pad_ctx.coeffs,
+        &bad_pad_ctx.settings,
+        &mut out,
+    )
+    .is_err());
+}

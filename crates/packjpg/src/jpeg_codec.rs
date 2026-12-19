@@ -2,7 +2,7 @@ use crate::bitops::{BitReader, BitWriter, ByteReader};
 use crate::context::{
     read_header_segment, try_zeroed_vec, DecodeHuffTables, EncodeHuffTables, HuffCodes, HuffTree,
     ImageGeometry, JpegBuffers, JpegType, ScanParams, CoeffStorage, CodecSettings,
-    LEADING_RST_SENTINEL, MAX_HUFF_BYTES, MAX_RST_ENTRIES,
+    LEADING_RST_SENTINEL, MAX_HUFF_BYTES, MAX_MERGED_JPEG_BYTES, MAX_RST_ENTRIES,
 };
 use crate::error::{CodecError, ErrorTolerance, StageId, WarningState};
 use crate::math::{
@@ -1397,6 +1397,35 @@ pub fn jpg_setup_imginfo(
     from_pjg: bool,
     stage: StageId,
 ) -> Result<(), CodecError> {
+    jpg_setup_imginfo_with_alloc(
+        hdrdata,
+        huff_len,
+        stream_bytes,
+        geom,
+        scan,
+        coeffs,
+        settings,
+        warnings,
+        from_pjg,
+        stage,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn jpg_setup_imginfo_with_alloc(
+    hdrdata: &[u8],
+    huff_len: usize,
+    stream_bytes: usize,
+    geom: &mut ImageGeometry,
+    scan: &mut ScanParams,
+    coeffs: &mut CoeffStorage,
+    settings: &mut CodecSettings,
+    warnings: &mut WarningState,
+    from_pjg: bool,
+    stage: StageId,
+    alloc_buffers: bool,
+) -> Result<(), CodecError> {
     let mut hpos = 0usize;
     let mut sos_dc_list = [0u8; 32];
     let mut sos_dc_cnt = 0usize;
@@ -1473,12 +1502,16 @@ pub fn jpg_setup_imginfo(
     }
     geom.mcuc = geom.mcuv * geom.mcuh;
 
+    // Exact c_lim=255 upper bound across zdst_high + zdst_low(x,y) + dc is 254.56 blocks/byte;
+    // +4096 covers tiny streams and implicit EOF zero padding.
+    const MAX_BLOCKS_PER_BYTE_PJG: u64 = 256;
+    const BLOCK_SLACK_PJG: u64 = 4096;
     let sb = stream_bytes as u64;
     let mut max_blocks = if sb == 0 {
         MAX_MCU_GRID
     } else {
-        let scaled = if sb <= (MAX_MCU_GRID / 1536) {
-            sb * 1536
+        let scaled = if sb <= ((MAX_MCU_GRID - BLOCK_SLACK_PJG) / MAX_BLOCKS_PER_BYTE_PJG) {
+            sb * MAX_BLOCKS_PER_BYTE_PJG + BLOCK_SLACK_PJG
         } else {
             MAX_MCU_GRID
         };
@@ -1547,15 +1580,26 @@ pub fn jpg_setup_imginfo(
         ci.sid = if geom.cmpc <= 3 { cmp } else { 0 };
     }
 
-    for cmp in 0..geom.cmpc {
-        let bc = geom.cmpnfo[cmp].bc;
-        let total = bc.checked_mul(64).ok_or(CodecError::OutOfMemory)?;
-        coeffs.colldata[cmp] = try_zeroed_vec(total)?;
-        coeffs.zdstdata[cmp] = try_zeroed_vec(bc)?;
-        coeffs.eobxhigh[cmp] = try_zeroed_vec(bc)?;
-        coeffs.eobyhigh[cmp] = try_zeroed_vec(bc)?;
-        coeffs.zdstxlow[cmp] = try_zeroed_vec(bc)?;
-        coeffs.zdstylow[cmp] = try_zeroed_vec(bc)?;
+    if alloc_buffers {
+        for cmp in 0..geom.cmpc {
+            let bc = geom.cmpnfo[cmp].bc;
+            let total = bc.checked_mul(64).ok_or(CodecError::OutOfMemory)?;
+            coeffs.colldata[cmp] = try_zeroed_vec(total)?;
+            coeffs.zdstdata[cmp] = try_zeroed_vec(bc)?;
+            coeffs.eobxhigh[cmp] = try_zeroed_vec(bc)?;
+            coeffs.eobyhigh[cmp] = try_zeroed_vec(bc)?;
+            coeffs.zdstxlow[cmp] = try_zeroed_vec(bc)?;
+            coeffs.zdstylow[cmp] = try_zeroed_vec(bc)?;
+        }
+    } else {
+        for cmp in 0..geom.cmpc {
+            coeffs.colldata[cmp].clear();
+            coeffs.zdstdata[cmp].clear();
+            coeffs.eobxhigh[cmp].clear();
+            coeffs.eobyhigh[cmp].clear();
+            coeffs.zdstxlow[cmp].clear();
+            coeffs.zdstylow[cmp].clear();
+        }
     }
     coeffs.zdist_valid = false;
 
@@ -1856,8 +1900,26 @@ pub fn read_jpeg(
 
 pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecError> {
     let stage = StageId::MergeJpeg;
-    let est = bufs.hdrdata.len() + bufs.huffdata.len() + bufs.grbgdata.len() + 64;
+    let mut emitted = 0usize;
+    let check_emitted = |emitted: &mut usize, add: usize| -> Result<(), CodecError> {
+        if add > MAX_MERGED_JPEG_BYTES.saturating_sub(*emitted) {
+            return Err(CodecError::fatal(
+                stage,
+                "merged jpeg exceeds maximum supported size",
+            ));
+        }
+        *emitted += add;
+        Ok(())
+    };
+    let est = bufs
+        .hdrdata
+        .len()
+        .saturating_add(bufs.huffdata.len())
+        .saturating_add(bufs.grbgdata.len())
+        .saturating_add(64)
+        .min(MAX_MERGED_JPEG_BYTES);
     out.try_reserve(est).map_err(|_| CodecError::OutOfMemory)?;
+    check_emitted(&mut emitted, 2)?;
     out.extend_from_slice(&[0xFF, 0xD8]);
 
     let mut hpos = 0usize;
@@ -1874,7 +1936,9 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
             hpos += len;
         }
 
-        out.try_reserve(hpos - tmp)
+        let hdr_chunk = hpos - tmp;
+        check_emitted(&mut emitted, hdr_chunk)?;
+        out.try_reserve(hdr_chunk)
             .map_err(|_| CodecError::OutOfMemory)?;
         out.extend_from_slice(&bufs.hdrdata[tmp..hpos]);
 
@@ -1898,6 +1962,7 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
             && bufs.rstp[rpos] == LEADING_RST_SENTINEL
         {
             let rst = (0xD0 + (cpos & 7)) as u8;
+            check_emitted(&mut emitted, 2)?;
             out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
             out.extend_from_slice(&[0xFF, rst]);
             rpos += 1;
@@ -1919,14 +1984,17 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
                 let slice = &bufs.huffdata[ipos..next_rst_pos];
                 if let Some(ff_off) = slice.iter().position(|&b| b == 0xFF) {
                     if ff_off > 0 {
+                        check_emitted(&mut emitted, ff_off)?;
                         out.try_reserve(ff_off)
                             .map_err(|_| CodecError::OutOfMemory)?;
                         out.extend_from_slice(&slice[..ff_off]);
                     }
+                    check_emitted(&mut emitted, 2)?;
                     out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
                     out.extend_from_slice(&[0xFF, 0x00]);
                     ipos += ff_off + 1;
                 } else {
+                    check_emitted(&mut emitted, slice.len())?;
                     out.try_reserve(slice.len())
                         .map_err(|_| CodecError::OutOfMemory)?;
                     out.extend_from_slice(slice);
@@ -1942,15 +2010,18 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
             // Emit byte at next_rst_pos and any RST markers attached to `ipos`.
             let b = bufs.huffdata[ipos];
             if b == 0xFF {
+                check_emitted(&mut emitted, 2)?;
                 out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
                 out.extend_from_slice(&[0xFF, 0x00]);
             } else {
+                check_emitted(&mut emitted, 1)?;
                 out.try_reserve(1).map_err(|_| CodecError::OutOfMemory)?;
                 out.push(b);
             }
             while rpos < bufs.rstp.len() && rpos < bufs.rstc && ipos == (bufs.rstp[rpos] as usize)
             {
                 let rst = (0xD0 + (cpos & 7)) as u8;
+                check_emitted(&mut emitted, 2)?;
                 out.try_reserve(2).map_err(|_| CodecError::OutOfMemory)?;
                 out.extend_from_slice(&[0xFF, rst]);
                 rpos += 1;
@@ -1962,6 +2033,7 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
         if bufs.has_rst_err && (scan - 1) < bufs.rst_err.len() {
             let rem_rst = usize::from(bufs.rst_err[scan - 1]);
             if rem_rst > 0 {
+                check_emitted(&mut emitted, rem_rst * 2)?;
                 out.try_reserve(rem_rst * 2)
                     .map_err(|_| CodecError::OutOfMemory)?;
                 for _ in 0..rem_rst {
@@ -1975,7 +2047,9 @@ pub fn merge_jpeg(bufs: &JpegBuffers, out: &mut Vec<u8>) -> Result<(), CodecErro
         scan += 1;
     }
 
-    out.try_reserve(2 + bufs.grbgdata.len())
+    let tail_len = 2usize.saturating_add(bufs.grbgdata.len());
+    check_emitted(&mut emitted, tail_len)?;
+    out.try_reserve(tail_len)
         .map_err(|_| CodecError::OutOfMemory)?;
     out.extend_from_slice(&[0xFF, 0xD9]);
     if !bufs.grbgdata.is_empty() {

@@ -2699,11 +2699,8 @@ pub struct FlatModelB2 {
 
 impl FlatModelB2 {
     pub fn new(dim0: usize, c_lim: i32) -> Result<Self, AriError> {
-        if dim0 == 0
-            || dim0 > ((i32::MAX as usize) >> 4)
-            || c_lim <= 1
-            || c_lim > 2047
-        {
+        const MAX_DIM0: usize = 65_536;
+        if dim0 == 0 || dim0 > MAX_DIM0 || c_lim <= 1 || c_lim > 2047 {
             return Err(AriError::InvalidModelBConfig);
         }
         let total = dim0.checked_mul(16).ok_or(AriError::OutOfMemory)?;

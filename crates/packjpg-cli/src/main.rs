@@ -598,18 +598,40 @@ fn write_output_atomic(target: &Path, bytes: &[u8], overwrite: bool) -> Result<(
     Ok(())
 }
 
-fn process_item(item: &WorkItem, cfg: &CliConfig, io_lock: &Mutex<()>) -> Result<(), String> {
-    let t0 = Instant::now();
-    let in_meta = fs::metadata(&item.input)
-        .map_err(|e| format!("cannot access '{}': {e}", item.input.display()))?;
+const MAX_INPUT_BYTES: u64 = 640 * 1024 * 1024;
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let in_meta = fs::metadata(path).map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
     if !in_meta.is_file() {
+        return Err(format!("refusing to read non-regular input '{}'", path.display()));
+    }
+    if in_meta.len() > max_bytes {
         return Err(format!(
-            "refusing to read non-regular input '{}'",
-            item.input.display()
+            "refusing to read '{}': size {} exceeds maximum supported limit ({max_bytes} bytes)",
+            path.display(),
+            in_meta.len()
         ));
     }
-    let input_bytes = fs::read(&item.input)
-        .map_err(|e| format!("failed to read '{}': {e}", item.input.display()))?;
+    let file = File::open(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let mut buf = Vec::new();
+    let cap_hint = usize::try_from(in_meta.len().min(16 * 1024 * 1024)).unwrap_or(0);
+    let _ = buf.try_reserve(cap_hint);
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "refusing to read '{}': file grew past maximum supported limit ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn process_item(item: &WorkItem, cfg: &CliConfig, io_lock: &Mutex<()>) -> Result<(), String> {
+    let t0 = Instant::now();
+    let input_bytes = read_regular_file_bounded(&item.input, MAX_INPUT_BYTES)?;
 
     let src_format = probe_format(&input_bytes);
     if src_format == Format::Unknown {
@@ -865,5 +887,18 @@ mod tests {
             panic!("expected -- - to parse as literal filename");
         };
         assert_eq!(dash_cfg.inputs, vec![PathBuf::from("-")]);
+    }
+
+    #[test]
+    fn read_regular_file_bounded_enforces_limit() {
+        let dir = std::env::temp_dir().join(format!("packjpg_cli_cap_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("sample.bin");
+        fs::write(&path, [1u8, 2, 3, 4, 5]).unwrap();
+
+        assert_eq!(read_regular_file_bounded(&path, 5).unwrap(), vec![1, 2, 3, 4, 5]);
+        assert!(read_regular_file_bounded(&path, 4).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
