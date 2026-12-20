@@ -1,46 +1,103 @@
-# packJPG-rs
+<h1 align="center">packJPG-rs</h1>
 
-Pure-Rust port of [**packJPG**](https://github.com/TarVanimelde/packJPG) (v2.5o) — lossless JPEG recompression that achieves ~15–20% smaller archives than standard Huffman-coded JPEGs while preserving 100% bit-for-bit identity on round-trip decompression.
+<p align="center">
+  Pure-Rust port of <a href="https://github.com/TarVanimelde/packJPG"><strong>packJPG</strong></a> (<code>v2.5o</code>) — lossless JPEG recompression that shrinks standard Huffman-coded JPEGs by <strong>~14–26%</strong> into <code>.pjg</code> archives while restoring <strong>100% bit-for-bit identical</strong> <code>.jpg</code> files.
+</p>
 
-`crates/packjpg` uses `#![forbid(unsafe_code)]`, has zero runtime crate dependencies, uses fallible `try_reserve*` memory allocations (`CodecError::OutOfMemory`) across image/bitstream buffers, and produces bit-identical `.pjg` and reconstructed `.jpg` byte streams matching C++ `packJPG` v2.5o.
+<p align="center">
+  <a href="https://github.com/TarVanimelde/packJPG-rs/actions/workflows/ci.yml"><img src="https://github.com/TarVanimelde/packJPG-rs/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/TarVanimelde/packJPG-rs/releases/latest"><img src="https://img.shields.io/github/v/release/TarVanimelde/packJPG-rs" alt="Latest Release" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/TarVanimelde/packJPG-rs" alt="License" /></a>
+</p>
+
+<p align="center">
+  <a href="https://tarvanimelde.github.io/packjpg-wasm-demo/">Live Browser Demo</a> ·
+  <a href="https://github.com/TarVanimelde/packJPG-rs/releases/latest">Releases</a> ·
+  <a href="https://github.com/TarVanimelde/packJPG">C++ Reference (v2.5o)</a> ·
+  <a href="#benchmarks">Benchmarks</a>
+</p>
 
 ---
 
-## Workspace Layout
+## Highlights
 
-- `crates/packjpg` — Pure-Rust `#![forbid(unsafe_code)]`, zero-dependency core library (`compress`, `decompress`, `convert`, `convert_with_details`, `probe_format`).
-- `crates/packjpg-cli` — Pure-Rust (`#![forbid(unsafe_code)]`) drop-in `packjpg` CLI binary with atomic temp-file writes, `-ver` round-trip checking, `-d` metadata discard, `-p` permissive mode, `-r`/`-out` directory processing, and `-j` multi-threaded batching.
-- `crates/packjpg-wasm` — `wasm-bindgen` bindings (`+simd128`) exporting `version`, `probe_format`, `convert`, `compress`, and `decompress`, plus an npm package template (`npm/`).
-- `crates/packjpg-cpp-oracle` — Opt-in C++ reference oracle crate (active only when `PACKJPG_CPP_DIR=/path/to/packJPG` is set) for differential verification, mutation fuzz smoke testing, and side-by-side native benchmarks.
-- `fuzz/` — Standalone `cargo-fuzz` (`libfuzzer-sys`) targets (`roundtrip` porting all 5 upstream fuzz oracles, plus `diff_cpp` under `--features cpp-oracle`).
-- `scripts/` — Corpus generation (`gen_equiv_corpus.py`) and WASM/npm build (`build-wasm.sh`).
-- `benches/` — Benchmark corpus generator (`gen_corpus.py`), WASM differential equivalency check (`verify_wasm_equiv.mjs`), and WASM size/speed/peak-memory suite (`bench_wasm.mjs`).
+- **Bit-identical to C++ `packJPG v2.5o`:** exact `.pjg` and reconstructed `.jpg` byte streams across baseline, extended-sequential, progressive, grayscale, YCbCr, and CMYK inputs.
+- **Faster and lighter:** **1.6×–2.1× faster** than C++ `-O3` on native benchmarks with **12.5% lower peak RAM** on a 2048×1536 photo.
+- **Safe & minimal:** `#![forbid(unsafe_code)]`, **zero runtime crate dependencies** in `packjpg`, and fallible `try_reserve*` allocations (`CodecError::OutOfMemory`) throughout.
+
+## Preview
+
+<p align="center">
+  <a href="https://tarvanimelde.github.io/packjpg-wasm-demo/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/TarVanimelde/packJPG-rs/main/docs/demo-dark.png" />
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/TarVanimelde/packJPG-rs/main/docs/demo-light.png" />
+      <img src="https://raw.githubusercontent.com/TarVanimelde/packJPG-rs/main/docs/demo-light.png" alt="packJPG WebAssembly browser demo showing lossless JPEG compression savings and bit-exact verification" width="85%" />
+    </picture>
+  </a>
+</p>
+
+> [!TIP]
+> Try the [**live browser demo**](https://tarvanimelde.github.io/packjpg-wasm-demo/) — everything runs locally in a Web Worker using `packjpg.wasm` (`+simd128`), and no images are ever uploaded.
 
 ---
 
-## Native CLI (`packjpg`)
+# Installation & Quick Start
 
-Build or install the pure-Rust CLI binary (`crates/packjpg-cli`):
+## Prebuilt Downloads
+
+Grab the latest release archives ([checksums](https://github.com/TarVanimelde/packJPG-rs/releases/latest/download/SHA256SUMS.txt)):
+
+| Target | Download | Contents |
+| --- | --- | --- |
+| Linux (`x86_64`) | [`packjpg-linux-x86_64.tar.gz`](https://github.com/TarVanimelde/packJPG-rs/releases/latest/download/packjpg-linux-x86_64.tar.gz) | `packjpg` CLI binary |
+| macOS (`arm64`) | [`packjpg-macos-arm64.tar.gz`](https://github.com/TarVanimelde/packJPG-rs/releases/latest/download/packjpg-macos-arm64.tar.gz) | `packjpg` CLI binary |
+| Windows (`x86_64`) | [`packjpg-windows-x86_64.zip`](https://github.com/TarVanimelde/packJPG-rs/releases/latest/download/packjpg-windows-x86_64.zip) | `packjpg.exe` CLI binary |
+| WebAssembly (Browser / Node ≥ 18) | [`packjpg-wasm.tar.gz`](https://github.com/TarVanimelde/packJPG-rs/releases/latest/download/packjpg-wasm.tar.gz) | `packjpg.wasm`, `packjpg.js`, `packjpg-sdk.mjs` & types |
+
+## CLI (`packjpg`)
+
+Install with Cargo from git, or build from a local checkout:
 
 ```bash
-cargo build --release -p packjpg-cli
-# binary at target/release/packjpg
+cargo install --git https://github.com/TarVanimelde/packJPG-rs packjpg-cli
+# or: cargo build --release -p packjpg-cli  (binary at target/release/packjpg)
 ```
 
-Usage:
+Common commands:
 
 ```bash
-packjpg photo.jpg                   # compresses photo.jpg -> photo.pjg
-packjpg photo.pjg                   # restores bit-identical photo.jpg
-packjpg -ver -o photo.jpg           # verify bit-exact round-trip before writing
-packjpg -d -out archive -r -j photos/  # recursive parallel batch with metadata discard
+packjpg photo.jpg                      # compresses photo.jpg -> photo.pjg
+packjpg photo.pjg                      # restores bit-identical photo.jpg
+packjpg -ver -o photo.jpg              # verify round-trip before overwriting
+packjpg -d -out archive -r -j photos/  # recursive parallel batch, stripping metadata
 ```
 
-Supported flags: `-h`/`--help`, `-V`/`--version`, `-d`/`--discard-meta`, `-p`/`--permissive`, `-ver`/`--verify`, `-o`/`--overwrite`, `-out <dir>`, `-r`/`--recursive`, `-j`/`-j<N>`/`--jobs <N>`, `-v0`/`-v1`/`-v2`, `-q`/`--quiet`, `-np`, and `--`.
+> [!TIP]
+> Pass `-ver` (`--verify`) when archiving important photos — it decodes the generated `.pjg` and verifies byte-for-byte identity against the input before atomically committing the output file.
 
----
+<details>
+<summary>All CLI flags</summary>
 
-## Rust API Quickstart
+| Flag | Purpose |
+| --- | --- |
+| `-h`, `--help` | Show help message |
+| `-V`, `--version` | Print version information |
+| `-d`, `--discard-meta` | Strip non-essential JPEG metadata (extra savings; image scan stays lossless) |
+| `-p`, `--permissive` | Proceed on warnings (`err_tol = 2`) |
+| `-ver`, `--verify` | Verify round-trip bit-exactness before committing output |
+| `-o`, `--overwrite` | Overwrite existing files (preserves POSIX mode bits; replaces symlinks) |
+| `-out`, `--out <dir>` | Write outputs into `<dir>` (also `-out=<dir>`, `--out=<dir>`) |
+| `-r`, `--recursive` | Recursively process directories (`.jpg`, `.jpeg`, `.pjg`) |
+| `-j`, `-j<N>`, `--jobs <N>` | Parallel worker threads (`0` or bare `-j` = auto, max `64`, default: `1`) |
+| `-v0`, `-v1`, `-v2` | Verbosity level (default: `1`) |
+| `-q`, `--quiet` | Suppress progress output (same as `-v0`) |
+| `-np` | Compatibility no-op |
+| `--` | Treat remaining arguments as paths |
+
+</details>
+
+## Rust Library (`packjpg`)
 
 ```rust
 use packjpg::{compress, convert, decompress, probe_format, CodecOptions, ErrorTolerance, Format};
@@ -58,113 +115,127 @@ let pjg = compress(jpg_bytes, &opts)?;
 let restored = decompress(&pjg, &opts)?;
 assert_eq!(restored, jpg_bytes);
 
-// Or auto-detect JPG <-> PJG from header magic:
+// Auto-detect JPG <-> PJG from the 2-byte header magic:
 let auto_out = convert(&pjg, &CodecOptions::default())?;
 assert_eq!(auto_out, jpg_bytes);
 ```
 
+Also exported: `convert_verified`, `convert_with_details` (`ConvertDetails`), `CustomSettings`, `CodecError`, `StageId`, and `VERSION`. Low-level codec modules (`aricoder`, `bitops`, `context`, `jpeg_codec`, `pjg_codec`, `tables`) are gated behind the opt-in `internal` Cargo feature.
+
+## WebAssembly (Browser & Node.js ≥ 18)
+
+Extract [`packjpg-wasm.tar.gz`](https://github.com/TarVanimelde/packJPG-rs/releases/latest/download/packjpg-wasm.tar.gz) (or build `target/wasm-pkg/` via `scripts/build-wasm.sh`):
+
+```js
+import initPackJPG from './packjpg-sdk.mjs';
+
+const pjg = await initPackJPG();
+const packed = pjg.compress(jpegUint8Array, { discardMeta: false, errTol: 1 });
+const restored = pjg.decompress(packed); // byte-for-byte identical to jpegUint8Array
+```
+
+> [!NOTE]
+> **Behavior & Limits**
+> - **Strict by default:** warnings (e.g., non-1 padbits) fail unless `-p` / `ErrorTolerance::Permissive` (`errTol: 2`) is set.
+> - **`-d` / `discard_meta`:** strips non-essential metadata (EXIF/XMP/ICC/comments) for smaller archives; the compressed image scan stays lossless, though restored bytes won't match the original file's metadata.
+> - **CLI safety defaults:** unlike C++ `packJPG`, `packjpg-cli` refuses to overwrite existing files without `-o`/`--overwrite`, skips stdin/stdout streaming, uses atomic sibling temp-file renames, and enforces a `640 MiB` input cap.
+> - **Format scope (`v2.5o`):** 8-bit Huffman JPEGs (baseline, extended-sequential, progressive). 12-bit, arithmetic-coded (`SOF9–15`), and `0xFF` header fill-byte JPEGs are rejected, matching C++ `packJPG v2.5o`.
+
 ---
 
-## Testing, Docs & Release Automation
+# Benchmarks
 
-### Standalone Pure-Rust Suite (no C++ required)
+## Native: Rust `--release` vs. C++ `-O3` (`bench_native`)
+
+Measured on the 4-image corpus generated by `benches/gen_corpus.py` (`packJPG-rs` `v0.1.0` / `d3cdc5c` vs. C++ `packJPG` `v2.5o` / `b1bcbf2`, same host and process, SHA-256 parity asserted on every case):
+
+| Case | Size (JPG → PJG) | Savings | Rust C | C++ C | Compress Speedup | Rust D | C++ D | Decompress Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `thumb_64x64_base` | 1.25 → 1.07 KiB | **−14.1%** | 0.43 ms | 0.73 ms | **1.7×** | 0.44 ms | 0.70 ms | **1.6×** |
+| `web_1024x768_base` | 205.2 → 152.1 KiB | **−25.9%** | 34.41 ms | 72.35 ms | **2.1×** | 38.53 ms | 75.20 ms | **2.0×** |
+| `prog_1280x960_420` | 297.8 → 236.0 KiB | **−20.8%** | 68.78 ms | 119.55 ms | **1.7×** | 69.99 ms | 133.50 ms | **1.9×** |
+| `photo_2048x1536_444` | 2.04 → 1.60 MiB | **−21.5%** | 304.62 ms | 627.39 ms | **2.1×** | 333.38 ms | 638.85 ms | **1.9×** |
+
+- **Peak RSS** (`--single-rss` on `photo_2048x1536_444.jpg`): **Rust 30.16 MiB** (`30,880 KiB`) vs. **C++ 34.48 MiB** (`35,308 KiB`) — **12.5% lower**.
+- *Note on methodology:* `Speedup = C++ time / Rust time` (higher is better). Exact millisecond totals vary with host CPU frequency; ratios above held steady across repeated runs (`thumb` 1.7×/1.6×, `web` 2.1×/2.0×, `prog` 1.7×/1.9×, `photo` 2.0×–2.1×/1.8×–1.9×).
+
+## WebAssembly Artifacts & Runtime
+
+`packjpg.wasm` sizes are freshly measured on `v0.1.0`; Emscripten figures below are kept from the earlier `v2.5n` baseline snapshot (Emscripten is not installed in CI):
+
+| Implementation | `packjpg.wasm` (raw / gz / br) | `packjpg.js` (raw / gz / br) | Total Brotli |
+| --- | --- | --- | ---: |
+| Rust `wasm-bindgen` (`+simd128`, `wasm-opt -Os`, `v0.1.0`) | 197,550 / 81,294 / 65,617 B | 8,017 / 2,015 / 1,800 B | **67,417 B** |
+| Emscripten C++ (`-O3 -flto`, `v2.5n` baseline) | 183,442 / 56,391 / 45,059 B | 8,959 / 3,238 / 2,924 B | 47,983 B |
+
+| Case *(`v2.5n` Emscripten snapshot)* | Rust C | Em C | Compress Speedup | Rust D | Em D | Decompress Speedup | Rust Peak Heap | Em Peak Heap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `thumb_64x64_base` | 1.00 ms | 2.26 ms | **2.3×** | 1.01 ms | 2.19 ms | **2.2×** | 1.19 MiB | 16.00 MiB |
+| `web_1024x768_base` | 63.41 ms | 139.57 ms | **2.2×** | 66.62 ms | 145.37 ms | **2.2×** | 4.50 MiB | 16.00 MiB |
+| `prog_1280x960_420` | 125.38 ms | 231.58 ms | **1.8×** | 130.78 ms | 256.13 ms | **2.0×** | 6.13 MiB | 16.00 MiB |
+| `photo_2048x1536_444` | 684.65 ms | 1,553.63 ms | **2.3×** | 725.06 ms | 1,603.23 ms | **2.2×** | 32.31 MiB | 40.00 MiB |
+| `synthetic_4096x2560` | 41.29 ms | 65.19 ms | **1.6×** | 52.68 ms | 104.73 ms | **2.0×** | 27.25 MiB | 27.75 MiB |
+
+## Parity & Verification
+
+Verified against C++ `packJPG v2.5o` with **0 mismatches** and **0 panics**:
+
+- **Golden fixtures:** `10/10` upstream `golden_corpus.json` cases (including `discard_meta` SHA-256) + `12/12` `golden_extended.json` axes match byte-for-byte.
+- **Diversified corpus (`scripts/gen_equiv_corpus.py`):** `363/363` images (`254` valid, `5` permissive-only, `104` negative) match on accept/reject, `.pjg` bytes, bidirectional `discard_meta`, permissive (`err_tol=2`), and 4-way cross-decode (`rust(rust_pjg) == cpp(rust_pjg) == rust(cpp_pjg) == cpp(cpp_pjg) == jpg`).
+- **Custom settings grid:** `100/100` `(nois_trs, segm_cnt)` combinations across grayscale, YCbCr 4:2:0, CMYK, and progressive JPEGs match byte-for-byte.
+- **Deep differential fuzzing (`diff_fuzz_deep`, release):** `115,447` cases (`5,298` truncate, `149` adversarial, `25,000` structural JPG, `25,000` structural PJG, `60,000` mutations) passed with **0 mismatches, 0 panics, and 0 slow inputs**.
+- **WASM parity:** `equiv_corpus` (`254/254` valid + `discardMeta`, `5/5` permissive-only, `104/104` negative) and `packjpg-wasm-demo` `test.mjs` (`6/6`) pass on the `197,550` B bundle (`102/102` vs. the earlier `v2.5n` Emscripten baseline via `verify_wasm_equiv.mjs`).
+
+---
+
+# Development
+
+## Workspace Layout
+
+- `crates/packjpg` — zero-dependency `#![forbid(unsafe_code)]` core library.
+- `crates/packjpg-cli` — `#![forbid(unsafe_code)]` CLI binary (depends only on `packjpg`).
+- `crates/packjpg-wasm` — `wasm-bindgen` bindings (`+simd128`) and npm template (`npm/`).
+- `crates/packjpg-cpp-oracle` — opt-in C++ reference oracle (`PACKJPG_CPP_DIR=/path/to/packJPG`) for differential tests, fuzzers, and `bench_native`.
+- `fuzz/` — `cargo-fuzz` targets (`roundtrip`, plus `diff_cpp` under `--features cpp-oracle`).
+- `scripts/` — `gen_equiv_corpus.py` and `build-wasm.sh`.
+- `benches/` — `gen_corpus.py`, `verify_wasm_equiv.mjs`, and `bench_wasm.mjs`.
+
+## Running Tests & Benchmarks
+
+Pure-Rust suite (no C++ checkout required):
 
 ```bash
 cargo test --workspace --exclude packjpg-cpp-oracle
-cargo test --workspace --exclude packjpg-cpp-oracle --release
+cargo test -p packjpg --features internal --tests --release   # includes codec_regressions & malformed_regressions
 cargo clippy --workspace --exclude packjpg-cpp-oracle --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --exclude packjpg-cpp-oracle
 ```
 
-Includes:
-- Unit suites covering `math`, `bitops`, `aricoder` (31-bit range coder, `ModelS`, `ModelB`, implicit EOF zero-tail cap), and `packjpg-cli` argument/extension handling.
-- CLI integration suite (`crates/packjpg-cli/tests/cli_integration.rs`) covering `--help`/`--version`, JPG⇄PJG round-trips, overwrite protection, `-ver`, `-d`, `-r`/`-out`/`-j` parallel directory processing, and temp-file cleanup on errors.
-- `golden_corpus`: All 10 fixtures from upstream `golden_corpus.json` (exact PJG SHA-256 parity, byte-identical JPEG round-trip, `discard_meta` SHA-256 & trailing byte preservation).
-- `golden_extended`: 12 additional SHA-256 parity axes generated against C++ v2.5o (CMYK 4:2:0, 2-comp asymmetric, SOF1 16-bit DQT `Pq=1`, non-interleaved SOF0, `padbit=0`, progressive `DRI` `RST0..RST7` wrap, `DRI=0` scan reset + mid-file DHT redefinition, `crst=255` trailing RSTs, `4x1` / `1x4` subsampling, odd `15x17` dims, and >64 KiB multi-chunk APP2 ICC + APP14 + Exif).
-- `malformed_regressions`: All 29 Stage `[5/8]` negative/padbit regressions + empty/short/unknown inputs.
-- `codec_regressions`: `test_library_api`, VGA (>4,096 blocks) + bidirectional `discard_meta`, multi-threaded concurrency, high-ratio solid 3072×3072, 320 KB trailer compression, progressive sparse/AC-refine checks, and trailing RST boundary tests.
-
-### C++ Reference Equivalency, Diversified Corpus & Differential Fuzzing
-
-Set `PACKJPG_CPP_DIR` to a local checkout of [`TarVanimelde/packJPG`](https://github.com/TarVanimelde/packJPG):
+C++ differential parity, deep fuzzing, and native benchmarks (requires a local checkout of [`TarVanimelde/packJPG`](https://github.com/TarVanimelde/packJPG)):
 
 ```bash
-# 1. Generate 363-image diversified equivalency corpus (254 valid, 5 permissive-only, 104 negative)
 python3 scripts/gen_equiv_corpus.py
-
-# 2. Run C++ <-> Rust differential suite (Strict, Permissive, Discard-Meta, 4-way cross-decode, custom settings grid)
 PACKJPG_CPP_DIR=/path/to/packJPG cargo test -p packjpg-cpp-oracle --release
+PACKJPG_CPP_DIR=/path/to/packJPG cargo run -p packjpg-cpp-oracle --release --example diff_fuzz_deep -- --mode all
 
-# 3. Run deterministic differential mutation fuzz smoke (debug + release)
-PACKJPG_CPP_DIR=/path/to/packJPG cargo run -p packjpg-cpp-oracle --example diff_fuzz_smoke -- 5000
-PACKJPG_CPP_DIR=/path/to/packJPG cargo run -p packjpg-cpp-oracle --example diff_fuzz_smoke --release -- 5500
-
-# 4. Run multi-mode deep differential fuzzing (truncation, adversarial, structural JPG/PJG, mutations)
-PACKJPG_CPP_DIR=/path/to/packJPG cargo run -p packjpg-cpp-oracle --example diff_fuzz_deep --release -- --mode all
+python3 benches/gen_corpus.py
+PACKJPG_CPP_DIR=/path/to/packJPG cargo run -p packjpg-cpp-oracle --release --example bench_native
 ```
 
----
+## Rebuilding the WebAssembly Package
 
-## WebAssembly (`wasm-bindgen`), npm Package & Releases
-
-Prerequisites: `rustup target add wasm32-unknown-unknown`, `wasm-bindgen-cli` (`0.2.130`), and Binaryen `wasm-opt` (e.g., `version_134.a`).
+Prerequisites: `rustup target add wasm32-unknown-unknown`, `wasm-bindgen-cli` (`0.2.130`), and Binaryen `wasm-opt` (`version_134.a`).
 
 ```bash
 bash scripts/build-wasm.sh
-```
-
-Produces a self-contained npm package directory in `target/wasm-pkg/` (`packjpg.js`, `packjpg.wasm` with `+simd128` + `wasm-opt -Os`, `packjpg-sdk.mjs`, `packjpg-sdk.d.ts`, `package.json`, `README.md`, `LICENSE`, and `COPYING`), consumed by [tarvanimelde.github.io/packjpg-wasm-demo](https://tarvanimelde.github.io/packjpg-wasm-demo/).
-
-```bash
-# Differential WASM equivalency, npm tarball check & benchmarks
-python3 benches/gen_corpus.py
-node benches/verify_wasm_equiv.mjs
-node benches/bench_wasm.mjs
 npm pack ./target/wasm-pkg --dry-run
 ```
 
-Pushing a `v*` tag triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml) to build and publish `packjpg` CLI archives (Linux x86_64, macOS arm64, Windows x86_64), the `packjpg-wasm` tarball, and `SHA256SUMS.txt`.
+Outputs `target/wasm-pkg/` (`packjpg.js`, `packjpg.d.ts`, `packjpg.wasm`, `packjpg-sdk.mjs`, `packjpg-sdk.d.ts`, `package.json`, `README.md`, `LICENSE`, `COPYING`), consumed by [tarvanimelde.github.io/packjpg-wasm-demo](https://tarvanimelde.github.io/packjpg-wasm-demo/). Pushing a `v*` tag triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml) to build and publish all CLI archives, `packjpg-wasm.tar.gz`, and `SHA256SUMS.txt`.
 
----
+## Contributing
 
-## Equivalency & Benchmarks
-
-### Differential Verification Summary (100% Parity vs. C++ v2.5o)
-
-- **Golden fixtures:** 10/10 upstream `golden_corpus.json` cases + `discard_meta` SHA-256 + 12/12 `golden_extended.json` axes match C++ v2.5o byte-for-byte.
-- **Diversified corpus (`scripts/gen_equiv_corpus.py`):** 363/363 images (`254` valid, `5` permissive-only, `104` negative) achieve 100% accept/reject agreement, byte-identical `.pjg` output, bidirectional `discard_meta` parity, permissive (`err_tol=2`) parity, and 4-way cross-decode parity (`rust(rust_pjg) == cpp(rust_pjg) == rust(cpp_pjg) == cpp(cpp_pjg) == jpg`).
-- **Custom settings grid:** 100/100 `(nois_trs, segm_cnt)` combinations across grayscale, YCbCr 4:2:0, CMYK, and progressive JPEGs match C++ v2.5o byte-for-byte.
-- **Deterministic differential fuzzing (`diff_fuzz_smoke`):** 5,000 debug mutations (`overflow-checks` + `debug_assert!` enabled) and 5,500 release mutations passed with **0 mismatches** and **0 panics**.
-- **Deep differential fuzzing (`diff_fuzz_deep`):** 12,447 debug cases (`overflow-checks` + `debug_assert!`) and 105,447 release cases across exhaustive truncation, adversarial payloads, structural JPEG/PJG fuzzing, and mutation fuzzing passed with **0 mismatches** and **0 panics**.
-- **WebAssembly differential parity (`verify_wasm_equiv.mjs`):** 102/102 corpus, synthetic (`4096×2560`), permissive, and negative inputs match the Emscripten C++ `.wasm` baseline byte-for-byte.
-
-### Native Benchmarks (Rust `--release` vs. C++ `-O3` via `bench_native`)
-
-| Case | Input (B) | PJG (B) | Rust Compress | C++ Compress | C Ratio | Rust Decompress | C++ Decompress | D Ratio |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `thumb_64x64_base` | 1,276 | 1,096 | 0.62 ms | 1.10 ms | 0.56× | 0.65 ms | 1.04 ms | 0.63× |
-| `web_1024x768_base` | 210,165 | 155,711 | 54.12 ms | 112.70 ms | 0.48× | 58.06 ms | 117.29 ms | 0.50× |
-| `prog_1280x960_420` | 304,993 | 241,664 | 104.83 ms | 190.01 ms | 0.55× | 109.09 ms | 213.56 ms | 0.51× |
-| `photo_2048x1536_444` | 2,143,101 | 1,681,269 | 594.22 ms | 1,226.98 ms | 0.48× | 639.81 ms | 1,298.87 ms | 0.49× |
-
-Isolated single-case peak RSS (`--single-rss` on `photo_2048x1536_444.jpg`): **Rust 30,848 KiB (30.13 MiB)** vs. **C++ 35,204 KiB (34.38 MiB)**.
-
-### WebAssembly Artifacts & Runtime Benchmarks (Rust `wasm-bindgen` vs. Emscripten)
-
-| Implementation | `packjpg.wasm` (raw / gz / br) | `packjpg.js` (raw / gz / br) | Total Brotli |
-| --- | --- | --- | ---: |
-| Rust `wasm-bindgen` (`+simd128`, `wasm-opt -Os`) | 191,485 / 78,613 / 62,622 B | 8,017 / 2,015 / 1,800 B | 64,422 B |
-| Emscripten C++ (`-O3 -flto`) | 183,442 / 56,391 / 45,059 B | 8,959 / 3,238 / 2,924 B | 47,983 B |
-
-| Case | Rust C (ms) | Em C (ms) | Rust D (ms) | Em D (ms) | Rust Peak Heap | Em Peak Heap |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `thumb_64x64_base` | 1.00 | 2.26 | 1.01 | 2.19 | 1.19 MiB | 16.00 MiB |
-| `web_1024x768_base` | 63.41 | 139.57 | 66.62 | 145.37 | 4.50 MiB | 16.00 MiB |
-| `prog_1280x960_420` | 125.38 | 231.58 | 130.78 | 256.13 | 6.13 MiB | 16.00 MiB |
-| `photo_2048x1536_444` | 684.65 | 1,553.63 | 725.06 | 1,603.23 | 32.31 MiB | 40.00 MiB |
-| `synthetic_4096x2560` | 41.29 | 65.19 | 52.68 | 104.73 | 27.25 MiB | 27.75 MiB |
-
----
+Bug reports and pull requests are welcome on [GitHub Issues](https://github.com/TarVanimelde/packJPG-rs/issues). Changes affecting codec behavior must preserve byte-identical parity with C++ `packJPG v2.5o`, keep `#![forbid(unsafe_code)]` with zero runtime dependencies in `packjpg`, and keep `packjpg.wasm <= 200,000` bytes.
 
 ## License
 
