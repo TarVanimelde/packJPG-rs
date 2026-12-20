@@ -351,21 +351,27 @@ fn unix_symlinks_non_utf8_and_numeric_dir_under_j() {
     );
     assert!(tree.join("valid.pjg").is_file());
 
-    // 2. Non-UTF-8 input filename converts cleanly
+    // 2. Non-UTF-8 input filename converts cleanly (macOS APFS rejects non-UTF-8 names with EILSEQ)
     let non_utf8_name = OsStr::from_bytes(b"caf\xff.jpg");
     let non_utf8_path = tmp.path().join(non_utf8_name);
     let non_utf8_pjg = tmp.path().join(OsStr::from_bytes(b"caf\xff.pjg"));
-    fs::write(&non_utf8_path, &jpg).unwrap();
-    let nu_run = Command::new(bin_path()).arg(&non_utf8_path).output().unwrap();
-    assert!(
-        nu_run.status.success(),
-        "non-UTF-8 path failed: {}",
-        String::from_utf8_lossy(&nu_run.stderr)
-    );
-    assert_eq!(
-        fs::read(&non_utf8_pjg).unwrap(),
-        packjpg::compress(&jpg, &packjpg::CodecOptions::default()).unwrap()
-    );
+    match fs::write(&non_utf8_path, &jpg) {
+        Ok(()) => {
+            let nu_run = Command::new(bin_path()).arg(&non_utf8_path).output().unwrap();
+            assert!(
+                nu_run.status.success(),
+                "non-UTF-8 path failed: {}",
+                String::from_utf8_lossy(&nu_run.stderr)
+            );
+            assert_eq!(
+                fs::read(&non_utf8_pjg).unwrap(),
+                packjpg::compress(&jpg, &packjpg::CodecOptions::default()).unwrap()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        Err(e) if e.raw_os_error() == Some(92) => {}
+        Err(e) => panic!("failed to write non-UTF-8 test file: {e}"),
+    }
 
     // 3. Bare -j followed by an existing numeric directory converts the directory cleanly
     let num_dir = tmp.path().join("2024");
