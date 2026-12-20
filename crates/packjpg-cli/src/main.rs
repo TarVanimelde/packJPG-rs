@@ -254,7 +254,7 @@ where
 fn help_text(program: &str) -> String {
     format!(
         "{ver} (packjpg-rs {PKG_VERSION})\n\
-Lossless JPEG <-> PJG recompression (100% bit-identical to C++ packJPG v2.5n)\n\n\
+Lossless JPEG <-> PJG recompression (100% bit-identical to C++ packJPG v2.5o)\n\n\
 Usage: {program} [OPTIONS] <FILES_OR_DIRS...>\n\n\
 Options:\n\
   -h, --help            Show this help message\n\

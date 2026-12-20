@@ -80,7 +80,7 @@ fn make_td0_ta1_jpeg(dc_val: i32) -> Vec<u8> {
 
 #[test]
 fn version_subnormals_minimal_and_256sym_huffman() {
-    assert_eq!(VERSION, "packJPG v2.5n");
+    assert_eq!(VERSION, "packJPG v2.5o");
     let subnormal = f64::from_bits(1);
     assert!(std::hint::black_box(subnormal * 1.0) > 0.0);
 

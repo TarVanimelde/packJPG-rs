@@ -1,7 +1,7 @@
 {
   "name": "@tarvanimelde/packjpg-wasm",
   "version": "0.1.0",
-  "description": "WebAssembly lossless JPEG <-> PJG recompressor (100% bit-identical to C++ packJPG v2.5n), built from pure-Rust packJPG-rs",
+  "description": "WebAssembly lossless JPEG <-> PJG recompressor (100% bit-identical to C++ packJPG v2.5o), built from pure-Rust packJPG-rs",
   "type": "module",
   "main": "./packjpg-sdk.mjs",
   "types": "./packjpg-sdk.d.ts",

@@ -70,7 +70,7 @@ jobs:
         run: cargo package -p packjpg --locked --no-verify
 
   cpp-oracle:
-    name: C++ v2.5n Differential Parity & Fuzz Smoke
+    name: C++ v2.5o Differential Parity & Fuzz Smoke
     runs-on: ubuntu-latest
     env:
       PACKJPG_CPP_DIR: ${{ github.workspace }}/.ci-deps/packJPG
@@ -97,7 +97,7 @@ jobs:
       - name: Clippy (cpp-oracle)
         run: cargo clippy -p packjpg-cpp-oracle --all-targets -- -D warnings
 
-      - name: Differential test suite vs C++ v2.5n
+      - name: Differential test suite vs C++ v2.5o
         run: cargo test -p packjpg-cpp-oracle --release
 
       - name: Differential fuzz smoke (release, 2000 mutations)
@@ -202,7 +202,7 @@ jobs:
           import initPackJPG from './target/wasm-pkg/packjpg-sdk.mjs';
 
           const pjg = await initPackJPG();
-          assert.equal(pjg.version(), 'packJPG v2.5n');
+          assert.equal(pjg.version(), 'packJPG v2.5o');
 
           const jpg = new Uint8Array([
             0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00,

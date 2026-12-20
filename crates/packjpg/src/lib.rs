@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust, 100% bit-identical port of **packJPG v2.5n** for lossless JPEG
+//! Pure-Rust, 100% bit-identical port of **packJPG v2.5o** for lossless JPEG
 //! recompression.
 //!
 //! Compresses baseline, extended-sequential, progressive, grayscale, YCbCr,
@@ -85,7 +85,7 @@ pub mod tables;
 mod tables;
 
 /// Upstream packJPG format compatibility version string.
-pub const VERSION: &str = "packJPG v2.5n";
+pub const VERSION: &str = "packJPG v2.5o";
 
 pub use context::{CodecOptions, CustomSettings};
 pub use error::{CodecError, ErrorTolerance, Format, StageId};

@@ -1,6 +1,6 @@
 # @tarvanimelde/packjpg-wasm
 
-WebAssembly bindings and ES module SDK for [`packJPG-rs`](https://github.com/TarVanimelde/packJPG-rs), a pure-Rust port of [`packJPG`](https://github.com/TarVanimelde/packJPG) v2.5n for **100% bit-identical lossless JPEG ⇄ PJG recompression**.
+WebAssembly bindings and ES module SDK for [`packJPG-rs`](https://github.com/TarVanimelde/packJPG-rs), a pure-Rust port of [`packJPG`](https://github.com/TarVanimelde/packJPG) v2.5o for **100% bit-identical lossless JPEG ⇄ PJG recompression**.
 
 ## Usage (Browser & Node.js ≥ 18)
 

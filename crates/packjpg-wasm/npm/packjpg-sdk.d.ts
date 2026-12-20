@@ -16,7 +16,7 @@ export interface PackJPGModuleOptions {
 }
 
 export interface PackJPGInstance {
-	/** Returns the library version string (e.g. `"packJPG v2.5n"`). */
+	/** Returns the library version string (e.g. `"packJPG v2.5o"`). */
 	version(): string;
 	/** Inspects the 2-byte header magic (allocates only the short returned format string in Wasm memory). */
 	probeFormat(input: BinaryInput): PackJPGFormat;

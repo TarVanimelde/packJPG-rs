@@ -1,8 +1,8 @@
 # packJPG-rs
 
-Pure-Rust port of [**packJPG**](https://github.com/TarVanimelde/packJPG) (v2.5n) — lossless JPEG recompression that achieves ~15–20% smaller archives than standard Huffman-coded JPEGs while preserving 100% bit-for-bit identity on round-trip decompression.
+Pure-Rust port of [**packJPG**](https://github.com/TarVanimelde/packJPG) (v2.5o) — lossless JPEG recompression that achieves ~15–20% smaller archives than standard Huffman-coded JPEGs while preserving 100% bit-for-bit identity on round-trip decompression.
 
-`crates/packjpg` uses `#![forbid(unsafe_code)]`, has zero runtime crate dependencies, uses fallible `try_reserve*` memory allocations (`CodecError::OutOfMemory`) across image/bitstream buffers, and produces bit-identical `.pjg` and reconstructed `.jpg` byte streams matching C++ `packJPG` v2.5n.
+`crates/packjpg` uses `#![forbid(unsafe_code)]`, has zero runtime crate dependencies, uses fallible `try_reserve*` memory allocations (`CodecError::OutOfMemory`) across image/bitstream buffers, and produces bit-identical `.pjg` and reconstructed `.jpg` byte streams matching C++ `packJPG` v2.5o.
 
 ---
 
@@ -80,7 +80,7 @@ Includes:
 - Unit suites covering `math`, `bitops`, `aricoder` (31-bit range coder, `ModelS`, `ModelB`, implicit EOF zero-tail cap), and `packjpg-cli` argument/extension handling.
 - CLI integration suite (`crates/packjpg-cli/tests/cli_integration.rs`) covering `--help`/`--version`, JPG⇄PJG round-trips, overwrite protection, `-ver`, `-d`, `-r`/`-out`/`-j` parallel directory processing, and temp-file cleanup on errors.
 - `golden_corpus`: All 10 fixtures from upstream `golden_corpus.json` (exact PJG SHA-256 parity, byte-identical JPEG round-trip, `discard_meta` SHA-256 & trailing byte preservation).
-- `golden_extended`: 12 additional SHA-256 parity axes generated against C++ v2.5n (CMYK 4:2:0, 2-comp asymmetric, SOF1 16-bit DQT `Pq=1`, non-interleaved SOF0, `padbit=0`, progressive `DRI` `RST0..RST7` wrap, `DRI=0` scan reset + mid-file DHT redefinition, `crst=255` trailing RSTs, `4x1` / `1x4` subsampling, odd `15x17` dims, and >64 KiB multi-chunk APP2 ICC + APP14 + Exif).
+- `golden_extended`: 12 additional SHA-256 parity axes generated against C++ v2.5o (CMYK 4:2:0, 2-comp asymmetric, SOF1 16-bit DQT `Pq=1`, non-interleaved SOF0, `padbit=0`, progressive `DRI` `RST0..RST7` wrap, `DRI=0` scan reset + mid-file DHT redefinition, `crst=255` trailing RSTs, `4x1` / `1x4` subsampling, odd `15x17` dims, and >64 KiB multi-chunk APP2 ICC + APP14 + Exif).
 - `malformed_regressions`: All 29 Stage `[5/8]` negative/padbit regressions + empty/short/unknown inputs.
 - `codec_regressions`: `test_library_api`, VGA (>4,096 blocks) + bidirectional `discard_meta`, multi-threaded concurrency, high-ratio solid 3072×3072, 320 KB trailer compression, progressive sparse/AC-refine checks, and trailing RST boundary tests.
 
@@ -129,11 +129,11 @@ Pushing a `v*` tag triggers [`.github/workflows/release.yml`](./.github/workflow
 
 ## Equivalency & Benchmarks
 
-### Differential Verification Summary (100% Parity vs. C++ v2.5n)
+### Differential Verification Summary (100% Parity vs. C++ v2.5o)
 
-- **Golden fixtures:** 10/10 upstream `golden_corpus.json` cases + `discard_meta` SHA-256 + 12/12 `golden_extended.json` axes match C++ v2.5n byte-for-byte.
+- **Golden fixtures:** 10/10 upstream `golden_corpus.json` cases + `discard_meta` SHA-256 + 12/12 `golden_extended.json` axes match C++ v2.5o byte-for-byte.
 - **Diversified corpus (`scripts/gen_equiv_corpus.py`):** 363/363 images (`254` valid, `5` permissive-only, `104` negative) achieve 100% accept/reject agreement, byte-identical `.pjg` output, bidirectional `discard_meta` parity, permissive (`err_tol=2`) parity, and 4-way cross-decode parity (`rust(rust_pjg) == cpp(rust_pjg) == rust(cpp_pjg) == cpp(cpp_pjg) == jpg`).
-- **Custom settings grid:** 100/100 `(nois_trs, segm_cnt)` combinations across grayscale, YCbCr 4:2:0, CMYK, and progressive JPEGs match C++ v2.5n byte-for-byte.
+- **Custom settings grid:** 100/100 `(nois_trs, segm_cnt)` combinations across grayscale, YCbCr 4:2:0, CMYK, and progressive JPEGs match C++ v2.5o byte-for-byte.
 - **Deterministic differential fuzzing (`diff_fuzz_smoke`):** 5,000 debug mutations (`overflow-checks` + `debug_assert!` enabled) and 5,500 release mutations passed with **0 mismatches** and **0 panics**.
 - **Deep differential fuzzing (`diff_fuzz_deep`):** 12,447 debug cases (`overflow-checks` + `debug_assert!`) and 105,447 release cases across exhaustive truncation, adversarial payloads, structural JPEG/PJG fuzzing, and mutation fuzzing passed with **0 mismatches** and **0 panics**.
 - **WebAssembly differential parity (`verify_wasm_equiv.mjs`):** 102/102 corpus, synthetic (`4096×2560`), permissive, and negative inputs match the Emscripten C++ `.wasm` baseline byte-for-byte.

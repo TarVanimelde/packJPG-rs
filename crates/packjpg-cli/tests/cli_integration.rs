@@ -61,7 +61,7 @@ fn help_and_version_succeed_and_invalid_flag_exits_2() {
     let ver = Command::new(bin_path()).arg("--version").output().unwrap();
     assert!(ver.status.success());
     let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains("packJPG v2.5n"));
+    assert!(ver_out.contains("packJPG v2.5o"));
 
     let bad = Command::new(bin_path()).arg("--not-a-flag").output().unwrap();
     assert_eq!(bad.status.code(), Some(2));
