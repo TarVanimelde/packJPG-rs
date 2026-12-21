@@ -7,7 +7,8 @@ TARGET_WASM="${REPO_ROOT}/target/wasm32-unknown-unknown/wasm-release/packjpg_was
 
 cd "${REPO_ROOT}"
 
-RUSTFLAGS="-C target-feature=+simd128" \
+# Tune LLVM inline/unroll thresholds so wasm32 keeps opt-level=3 hot-loop speed while staying under 200 KB.
+RUSTFLAGS="-C target-feature=+simd128 -C llvm-args=-inline-threshold=75 -C llvm-args=-unroll-threshold=40" \
   cargo build -p packjpg-wasm --target wasm32-unknown-unknown --profile wasm-release
 
 rm -rf "${OUT_DIR}"

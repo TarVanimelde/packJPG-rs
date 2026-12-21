@@ -435,9 +435,8 @@ impl ArithmeticEncoder {
 
         let nr = old_nr.min(32) as u32;
         let rem = k.wrapping_sub(1) & 31;
-        let tail = bits & ((1u64 << rem) - 1);
-        let nr_fill = ((1u64 << nr) - 1) & first_bit.wrapping_sub(1);
-        let combined = (((first_bit << nr) | nr_fill) << rem) | tail;
+        let top_part = (1u64 << nr) - (first_bit ^ 1);
+        let combined = (top_part << rem) | (bits ^ (first_bit << rem));
         let emit_n = (nr + k) & (e12_mask as u32);
         let emit_bits = combined & e12_mask;
 
@@ -619,14 +618,10 @@ impl<'a> ArithmeticDecoder<'a> {
                 self.pos += 1;
                 b
             } else {
-                if self
-                    .eof_zero_bytes
-                    .saturating_sub((self.bits_left as usize) >> 3)
-                    >= 512
-                {
+                self.eof_zero_bytes += 1;
+                if self.eof_zero_bytes > 512 {
                     return Err(AriError::UnexpectedEof);
                 }
-                self.eof_zero_bytes += 1;
                 0
             };
             self.bit_buf |= u64::from(next_b) << (56 - (self.bits_left as u32));
@@ -649,30 +644,6 @@ impl<'a> ArithmeticDecoder<'a> {
     }
 
     #[inline(always)]
-    fn normalize_branchless(&mut self, mut clow_local: u32, mut chigh_local: u32) {
-        let bit_buf = self.bit_buf;
-        let mut stream = (u64::from(self.ccode) << 31) | (bit_buf >> 33);
-
-        let k = (((clow_local ^ chigh_local) << 1) | 1).leading_zeros();
-        clow_local = (clow_local << k) & MASK100;
-        chigh_local = (!((!chigh_local) << k)) & MASK100;
-        stream <<= k;
-
-        let e3 = (((!clow_local) | chigh_local) << 2 | 3).leading_zeros();
-        clow_local = (clow_local << e3) & (CODER_LIMIT050 - 1);
-        chigh_local = (!((!chigh_local) << e3) & (CODER_LIMIT050 - 1)) | CODER_LIMIT050;
-        let msb = stream & (1u64 << 61);
-        let ccode_local = ((msb | ((stream << e3) & ((1u64 << 61) - 1))) >> 31) as u32;
-
-        let total_shift = k + e3;
-        self.bit_buf = bit_buf << total_shift;
-        self.bits_left -= total_shift as i32;
-        self.chigh = chigh_local;
-        self.clow = clow_local;
-        self.ccode = ccode_local;
-    }
-
-    #[inline(always)]
     fn normalize(&mut self, clow_local: u32, chigh_local: u32) -> Result<(), AriError> {
         debug_assert!(
             clow_local <= self.ccode
@@ -689,14 +660,28 @@ impl<'a> ArithmeticDecoder<'a> {
 
     #[inline(never)]
     fn normalize_slow(&mut self, clow_local: u32, chigh_local: u32) -> Result<(), AriError> {
-        if (self.bits_left < 31) | (self.eof_zero_bytes > 8) {
-            if self.bits_left < 31 && self.data.len().saturating_sub(self.pos) >= 8 {
-                self.fill_bit_reservoir()?;
-            } else {
-                return self.normalize_slow_guard(clow_local, chigh_local);
-            }
+        let k = (((clow_local ^ chigh_local) << 1) | 1).leading_zeros();
+        let clow_k = (clow_local << k) & MASK100;
+        let chigh_k = (!((!chigh_local) << k)) & MASK100;
+        let e3 = (((!clow_k) | chigh_k) << 2 | 3).leading_zeros();
+        let total_shift = k + e3;
+        if (self.bits_left < total_shift as i32) | (self.eof_zero_bytes > 8) {
+            return self.normalize_slow_guard(clow_local, chigh_local);
         }
-        self.normalize_branchless(clow_local, chigh_local);
+        let bit_buf = self.bit_buf;
+        let mut stream = (u64::from(self.ccode) << 31) | (bit_buf >> 33);
+        stream <<= k;
+
+        let clow_out = (clow_k << e3) & (CODER_LIMIT050 - 1);
+        let chigh_out = (!((!chigh_k) << e3) & (CODER_LIMIT050 - 1)) | CODER_LIMIT050;
+        let msb = stream & (1u64 << 61);
+        let ccode_out = ((msb | ((stream << e3) & ((1u64 << 61) - 1))) >> 31) as u32;
+
+        self.bit_buf = bit_buf << total_shift;
+        self.bits_left -= total_shift as i32;
+        self.chigh = chigh_out;
+        self.clow = clow_out;
+        self.ccode = ccode_out;
         Ok(())
     }
 
@@ -2299,43 +2284,27 @@ impl FlatModelS2 {
                 return self.encode_ctx2_excluded(enc, idx3, excl_mask, excl_sb0, cu);
             }
             let curr_total = u32::from(node.total_count);
-            let lo = u64::from_le_bytes([
-                node.counts[0],
-                node.counts[1],
-                node.counts[2],
-                node.counts[3],
-                node.counts[4],
-                node.counts[5],
-                node.counts[6],
-                node.counts[7],
-            ]);
-            let hi = u64::from_le_bytes([
-                node.counts[8],
-                node.counts[9],
-                node.counts[10],
-                node.counts[11],
-                node.counts[12],
-                node.counts[13],
-                node.counts[14],
-                node.counts[15],
-            ]);
-            let mask_lo = if cu >= 8 {
-                !0u64
+            let before = if cu <= 7 {
+                let lo = u64::from_le_bytes([
+                    node.counts[0],
+                    node.counts[1],
+                    node.counts[2],
+                    node.counts[3],
+                    node.counts[4],
+                    node.counts[5],
+                    node.counts[6],
+                    node.counts[7],
+                ]);
+                let l = lo & ((1u64 << (cu << 3)) - 1);
+                let s = (l & 0x00FF_00FF_00FF_00FF) + ((l >> 8) & 0x00FF_00FF_00FF_00FF);
+                (s.wrapping_mul(0x0001_0001_0001_0001) >> 48) as u32
             } else {
-                (1u64 << (cu << 3)) - 1
+                let mut sum = 0u32;
+                for &v in &node.counts[..cu.min(16)] {
+                    sum += u32::from(v);
+                }
+                sum
             };
-            let mask_hi = if cu <= 8 {
-                0u64
-            } else {
-                (1u64 << ((cu - 8) << 3)) - 1
-            };
-            let l = lo & mask_lo;
-            let h = hi & mask_hi;
-            let s = (l & 0x00FF_00FF_00FF_00FF)
-                + ((l >> 8) & 0x00FF_00FF_00FF_00FF)
-                + (h & 0x00FF_00FF_00FF_00FF)
-                + ((h >> 8) & 0x00FF_00FF_00FF_00FF);
-            let before = (s.wrapping_mul(0x0001_0001_0001_0001) >> 48) as u32;
             let esc_prob =
                 calc_esc_prob_flat(excl_sb0, usize::from(node.nonzero_count), node.max_count);
             let high_count = curr_total - before;
@@ -4955,6 +4924,124 @@ mod tests {
             Err(AriError::Corrupted)
         );
         assert_eq!(ms_pa2.current_order, ms_pa2.max_order);
+    }
+
+    #[test]
+    fn lazy_eof_and_wave2_encoder_invariants() {
+        // 1. fill_bit_reservoir enforces exact C++ eof_zero_bytes > 512 even when bits_left > 0.
+        let mut dec_eof = ArithmeticDecoder::new(&[]).unwrap();
+        dec_eof.bits_left = 40;
+        dec_eof.bit_buf = 0;
+        dec_eof.eof_zero_bytes = 512;
+        assert_eq!(dec_eof.fill_bit_reservoir(), Err(AriError::UnexpectedEof));
+        assert_eq!(dec_eof.eof_zero_bytes, 513);
+
+        // 2. normalize_slow stays strictly lazy when bits_left >= k + e3 (does not pull from data).
+        let data = [0xA5u8; 32];
+        let mut dec_lazy = ArithmeticDecoder::new(&data).unwrap();
+        let clow = 0x1000_0000u32;
+        let chigh = 0x1FFF_FFFFu32;
+        let k = (((clow ^ chigh) << 1) | 1).leading_zeros();
+        let clow_k = (clow << k) & MASK100;
+        let chigh_k = (!((!chigh) << k)) & MASK100;
+        let e3 = (((!clow_k) | chigh_k) << 2 | 3).leading_zeros();
+        let total = (k + e3) as i32;
+        assert!(total < 31);
+        dec_lazy.clow = clow;
+        dec_lazy.chigh = chigh;
+        dec_lazy.ccode = 0x1234_5678;
+        dec_lazy.bit_buf = 0xF0E1_D2C3_B4A5_9687;
+        dec_lazy.bits_left = total;
+        dec_lazy.pos = 8;
+        dec_lazy.eof_zero_bytes = 0;
+        dec_lazy.normalize_slow(clow, chigh).unwrap();
+        assert_eq!(dec_lazy.pos, 8);
+        assert_eq!(dec_lazy.eof_zero_bytes, 0);
+        assert_eq!(dec_lazy.bits_left, 0);
+
+        // 3. ArithmeticEncoder::normalize_slow simplified packing matches explicit reference.
+        for &nr in &[0u32, 1, 31, 32] {
+            for &k in &[0u32, 1, 2, 15, 31] {
+                for &first_bit in &[0u64, 1] {
+                    let rem = k.wrapping_sub(1) & 31;
+                    let tail_patterns: &[u64] = if rem == 0 {
+                        &[0]
+                    } else {
+                        let max_tail = (1u64 << rem) - 1;
+                        if max_tail > 1 {
+                            &[0, 1, 0x2AAA_AAAA]
+                        } else {
+                            &[0, 1]
+                        }
+                    };
+                    for &raw_tail in tail_patterns {
+                        let tail = raw_tail & ((1u64 << rem) - 1);
+                        let bits = (first_bit << rem) | tail;
+                        let top_part = (1u64 << nr) - (first_bit ^ 1);
+                        let fast = (top_part << rem) | (bits ^ (first_bit << rem));
+                        let nr_fill = ((1u64 << nr) - 1) & first_bit.wrapping_sub(1);
+                        let reference = (((first_bit << nr) | nr_fill) << rem) | tail;
+                        assert_eq!(fast, reference, "nr={nr} k={k} first_bit={first_bit}");
+                    }
+                }
+            }
+        }
+
+        // 4. FlatModelS2::encode_ctx2_fast matches ModelS across cu = 0..=15 (incl. 7->8 split).
+        let mut flat = FlatModelS2::new(16, 4, 255).unwrap();
+        let mut ref_m = ModelS::new(16, 4, 2, 255).unwrap();
+        let mut enc_f = ArithmeticEncoder::new();
+        let mut enc_r = ArithmeticEncoder::new();
+        for &sym in &[0i32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+            for rep in 0..(if sym < 8 { 20 } else { 15 }) {
+                let s = (sym + (rep & 1)) & 15;
+                flat.encode_ctx2_fast(&mut enc_f, 1, 2, 0, 16, s).unwrap();
+                ref_m.shift_context(1).unwrap();
+                ref_m.shift_context(2).unwrap();
+                ref_m.encode(&mut enc_r, s).unwrap();
+            }
+        }
+        assert_eq!(enc_f.finalize().unwrap(), enc_r.finalize().unwrap());
+
+        // Stress high lane counts near 254 for lo-only SWAR (cu <= 7) and fallback (cu >= 8).
+        let mut flat_hi = FlatModelS2::new(16, 2, 255).unwrap();
+        let mut ref_hi = ModelS::new(16, 2, 2, 255).unwrap();
+        let mut enc_fh = ArithmeticEncoder::new();
+        let mut enc_rh = ArithmeticEncoder::new();
+        for round in 0..240 {
+            let s = round % 16;
+            flat_hi.encode_ctx2_fast(&mut enc_fh, 0, 0, 0, 16, s).unwrap();
+            ref_hi.shift_context(0).unwrap();
+            ref_hi.shift_context(0).unwrap();
+            ref_hi.encode(&mut enc_rh, s).unwrap();
+        }
+        assert_eq!(enc_fh.finalize().unwrap(), enc_rh.finalize().unwrap());
+
+        // Directly saturate counts[0..16] to 250 so 4*500 approaches the u16 SWAR lane bound safely.
+        let mut flat_sat = FlatModelS2::new(16, 2, 255).unwrap();
+        let mut ref_sat = ModelS::new(16, 2, 2, 255).unwrap();
+        for s in 0..16i32 {
+            let node = &mut flat_sat.nodes_order2[0];
+            node.counts[s as usize] = 250;
+            node.total_count += 250;
+            node.nonzero_mask |= 1u16 << s;
+            node.nonzero_count += 1;
+            node.max_count = 250;
+            ref_sat.shift_context(0).unwrap();
+            ref_sat.shift_context(0).unwrap();
+            for _ in 0..250 {
+                ref_sat.update_model(s).unwrap();
+            }
+        }
+        let mut enc_fs = ArithmeticEncoder::new();
+        let mut enc_rs = ArithmeticEncoder::new();
+        for s in 0..16i32 {
+            flat_sat.encode_ctx2_fast(&mut enc_fs, 0, 0, 0, 16, s).unwrap();
+            ref_sat.shift_context(0).unwrap();
+            ref_sat.shift_context(0).unwrap();
+            ref_sat.encode(&mut enc_rs, s).unwrap();
+        }
+        assert_eq!(enc_fs.finalize().unwrap(), enc_rs.finalize().unwrap());
     }
 }
 

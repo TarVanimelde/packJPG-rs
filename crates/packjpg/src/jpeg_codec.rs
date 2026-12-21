@@ -18,6 +18,7 @@ pub const fn jpg_valid_sos_length(len: usize, ns: usize) -> bool {
     ns >= 1 && ns <= 4 && len == 8 + 2 * ns
 }
 
+
 #[inline]
 pub fn jpg_parse_dht_counts(clen: &[u8]) -> Option<usize> {
     if clen.len() < 16 || clen[0] > 1 {
@@ -200,6 +201,7 @@ pub fn jpg_next_huffcode(huffr: &mut BitReader<'_>, ctree: &HuffTree) -> i32 {
 
 struct BlockTile {
     data: Box<[[i16; 64]; 32]>,
+    nz_masks: [u64; 32],
     base: usize,
     len: usize,
 }
@@ -208,6 +210,7 @@ impl BlockTile {
     fn new() -> Self {
         Self {
             data: vec![[0i16; 64]; 32].into_boxed_slice().try_into().unwrap(),
+            nz_masks: [0u64; 32],
             base: 0,
             len: 0,
         }
@@ -237,20 +240,63 @@ impl BlockTile {
     }
 
     #[inline(always)]
-    fn get_block_mut(
+    fn get_block_and_mask(
         &mut self,
         flat: &[i16],
         bc: usize,
         dpos: usize,
         from: usize,
         to: usize,
-        sal: u8,
-    ) -> &mut [i16; 64] {
+    ) -> (&mut [i16; 64], u64) {
         let off = dpos.wrapping_sub(self.base);
         if off >= self.len {
-            self.refill(flat, bc, dpos, from, to, sal);
+            self.refill_with_mask(flat, bc, dpos, from, to);
         }
-        &mut self.data[dpos & 31]
+        let slot = dpos & 31;
+        (&mut self.data[slot], self.nz_masks[slot])
+    }
+
+    #[inline(never)]
+    fn refill_with_mask(&mut self, flat: &[i16], bc: usize, dpos: usize, from: usize, to: usize) {
+        let base = dpos & !31;
+        let len = 32.min(bc - base);
+        self.base = base;
+        self.len = len;
+        self.nz_masks = [0u64; 32];
+        if to >= 64 || from > to {
+            return;
+        }
+        if len == 32 {
+            for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
+                let bpos = from + rel;
+                let bit = 1u64 << bpos;
+                if let Some(chunk) = band.get(base..).and_then(|s| s.first_chunk::<32>()) {
+                    for ((dst, mask), &v) in self
+                        .data
+                        .iter_mut()
+                        .zip(self.nz_masks.iter_mut())
+                        .zip(chunk.iter())
+                    {
+                        dst[bpos] = v;
+                        *mask |= u64::from(v != 0).wrapping_neg() & bit;
+                    }
+                }
+            }
+            return;
+        }
+        for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
+            let bpos = from + rel;
+            let bit = 1u64 << bpos;
+            let src = &band[base..base + len];
+            for ((dst, mask), &v) in self.data[..len]
+                .iter_mut()
+                .zip(self.nz_masks[..len].iter_mut())
+                .zip(src.iter())
+            {
+                dst[bpos] = v;
+                *mask |= u64::from(v != 0).wrapping_neg() & bit;
+            }
+        }
     }
 
     #[inline(never)]
@@ -263,7 +309,7 @@ impl BlockTile {
             return;
         }
         if sal == 0 {
-            if len == 32 {
+                if len == 32 {
                 for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
                     let bpos = from + rel;
                     if let Some(chunk) = band.get(base..).and_then(|s| s.first_chunk::<32>()) {
@@ -272,13 +318,13 @@ impl BlockTile {
                         }
                     }
                 }
-            } else {
-                for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
-                    let bpos = from + rel;
-                    let src = &band[base..base + len];
-                    for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
-                        dst[bpos] = v;
-                    }
+                return;
+            }
+            for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
+                let bpos = from + rel;
+                let src = &band[base..base + len];
+                for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
+                    dst[bpos] = v;
                 }
             }
         } else if sal >= 16 {
@@ -288,7 +334,7 @@ impl BlockTile {
         } else {
             let p = u32::from(sal);
             let mask = (1i32 << p) - 1;
-            if len == 32 {
+                if len == 32 {
                 let mut tmp = [0i16; 32];
                 for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
                     let bpos = from + rel;
@@ -302,16 +348,129 @@ impl BlockTile {
                         }
                     }
                 }
+                return;
+            }
+            for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
+                let bpos = from + rel;
+                let src = &band[base..base + len];
+                for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
+                    let v32 = i32::from(v);
+                    dst[bpos] = ((v32 + ((v32 >> 31) & mask)) >> p) as i16;
+                }
+            }
+        }
+    }
+}
+
+struct DeltaTile {
+    data: Box<[[i8; 32]; 64]>,
+    base: usize,
+    len: usize,
+    dirty_bands: u64,
+}
+
+impl DeltaTile {
+    fn new() -> Self {
+        Self {
+            data: vec![[0i8; 32]; 64].into_boxed_slice().try_into().unwrap(),
+            base: 0,
+            len: 0,
+            dirty_bands: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_dirty(&self) -> bool {
+        self.dirty_bands != 0
+    }
+
+    #[inline(always)]
+    fn record_block(&mut self, slot: usize, block: &[i16; 64], delta_mask: u64) {
+        let mut m = delta_mask;
+        while m != 0 {
+            let bpos = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.data[bpos][slot] = ((block[bpos] >> 15) | 1) as i8;
+        }
+        self.dirty_bands |= delta_mask;
+    }
+
+    #[inline(never)]
+    fn flush_to(&mut self, flat: &mut [i16], stride: usize, shift: i32) -> Option<usize> {
+        let mut dirty = self.dirty_bands;
+        if dirty == 0 {
+            return None;
+        }
+        let base = self.base;
+        let len = self.len;
+        let mut fail_slot = usize::MAX;
+        if len == 32 {
+            let mut tmp = [0i16; 32];
+            while dirty != 0 {
+                let bpos = dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                let row = &mut flat[bpos * stride + base..bpos * stride + base + 32];
+                let deltas = &mut self.data[bpos];
+                let mut ovf = 0u32;
+                for ((t, &cur), &d) in tmp.iter_mut().zip(row.iter()).zip(deltas.iter()) {
+                    let next = i32::from(cur) + i32::from(d) * shift;
+                    ovf |= (next + 32768) as u32;
+                    *t = next as i16;
+                }
+                if (ovf & !0xFFFF) == 0 && fail_slot == usize::MAX {
+                    row.copy_from_slice(&tmp);
+                } else if (ovf & !0xFFFF) != 0 {
+                    for (slot, (&cur, &d)) in row.iter().zip(deltas.iter()).enumerate() {
+                        if slot >= fail_slot {
+                            break;
+                        }
+                        if checked_short(i32::from(cur) + i32::from(d) * shift).is_none() {
+                            fail_slot = slot;
+                            break;
+                        }
+                    }
+                }
+                *deltas = [0i8; 32];
+            }
+            self.dirty_bands = 0;
+            return if fail_slot != usize::MAX {
+                Some(base + fail_slot)
             } else {
-                for (rel, band) in flat[from * bc..(to + 1) * bc].chunks_exact(bc).enumerate() {
-                    let bpos = from + rel;
-                    let src = &band[base..base + len];
-                    for (dst, &v) in self.data[..len].iter_mut().zip(src.iter()) {
-                        let v32 = i32::from(v);
-                        dst[bpos] = ((v32 + ((v32 >> 31) & mask)) >> p) as i16;
+                None
+            };
+        }
+        while dirty != 0 {
+            let bpos = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            let row = &mut flat[bpos * stride + base..bpos * stride + base + len];
+            let deltas = &mut self.data[bpos];
+            let mut ovf = 0u32;
+            for (&cur, &d) in row.iter().zip(deltas[..len].iter()) {
+                let next = i32::from(cur) + i32::from(d) * shift;
+                ovf |= (next + 32768) as u32;
+            }
+            if (ovf & !0xFFFF) == 0 && fail_slot == usize::MAX {
+                for (dst, &d) in row.iter_mut().zip(deltas[..len].iter()) {
+                    *dst = (i32::from(*dst) + i32::from(d) * shift) as i16;
+                }
+            } else if (ovf & !0xFFFF) != 0 {
+                for (slot, (&cur, &d)) in row.iter().zip(deltas[..len].iter()).enumerate() {
+                    if slot >= fail_slot {
+                        break;
+                    }
+                    if checked_short(i32::from(cur) + i32::from(d) * shift).is_none() {
+                        fail_slot = slot;
+                        break;
                     }
                 }
             }
+            *deltas = [0i8; 32];
+        }
+        self.dirty_bands = 0;
+        if fail_slot != usize::MAX {
+            Some(base + fail_slot)
+        } else {
+            None
         }
     }
 }
@@ -934,17 +1093,21 @@ fn jpg_encode_ac_prg_fs(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn jpg_decode_ac_prg_sa(
     huffr: &mut BitReader<'_>,
     actree: &HuffTree,
     block: &mut [i16; 64],
+    nz_mask: u64,
     eobrun: &mut i32,
     from: usize,
     to: usize,
     trailing_zrl: &mut bool,
-) -> i32 {
+) -> (i32, u64) {
     let mut bpos = from;
     let mut eob = to as i32;
+    let mut delta_mask = 0u64;
+    let mut nz_cur = nz_mask & (!0u64 << from);
     *trailing_zrl = false;
 
     if *eobrun == 0 {
@@ -959,21 +1122,21 @@ fn jpg_decode_ac_prg_sa(
                 } else {
                     let hc = jpg_next_huffcode(huffr, actree);
                     if hc < 0 {
-                        return -1;
+                        return (-1, delta_mask);
                     }
                     hc as u8
                 }
             } else {
                 let hc = jpg_next_huffcode(huffr, actree);
                 if hc < 0 {
-                    return -1;
+                    return (-1, delta_mask);
                 }
                 hc as u8
             };
-            let l = lbits_u8(hc_u8, 4) as i32;
+            let l = lbits_u8(hc_u8, 4) as usize;
             let r = rbits_u8(hc_u8, 4);
             if l == 15 || r > 0 {
-                let mut z = l;
+                let mut rem_zeros = l;
                 let v = if r == 0 {
                     *trailing_zrl = true;
                     0i16
@@ -981,25 +1144,33 @@ fn jpg_decode_ac_prg_sa(
                     *trailing_zrl = false;
                     if huffr.read_bit() == 0 { -1 } else { 1 }
                 } else {
-                    return -1;
+                    return (-1, delta_mask);
                 };
+                let mut cur = bpos;
                 loop {
-                    if block[bpos] == 0 {
-                        if z > 0 {
-                            z -= 1;
-                        } else {
-                            block[bpos] = v;
-                            bpos += 1;
-                            break;
-                        }
+                    let next_nz = if nz_cur != 0 {
+                        nz_cur.trailing_zeros() as usize
                     } else {
-                        let n = i16::from(huffr.read_bit());
-                        block[bpos] = if block[bpos] > 0 { n } else { -n };
+                        to + 1
+                    };
+                    let gap = next_nz - cur;
+                    if rem_zeros < gap {
+                        let target = cur + rem_zeros;
+                        if v != 0 {
+                            delta_mask |= 1u64 << target;
+                            block[target] = v;
+                        }
+                        bpos = target + 1;
+                        break;
                     }
-                    if bpos >= to {
-                        return -1;
+                    if next_nz > to {
+                        return (-1, delta_mask);
                     }
-                    bpos += 1;
+                    rem_zeros -= gap;
+                    let n = u64::from(huffr.read_bit());
+                    delta_mask |= n << next_nz;
+                    nz_cur &= nz_cur - 1;
+                    cur = next_nz + 1;
                 }
             } else {
                 eob = bpos as i32;
@@ -1012,15 +1183,16 @@ fn jpg_decode_ac_prg_sa(
     }
 
     if *eobrun > 0 {
-        for slot in &mut block[bpos..=to] {
-            if *slot != 0 {
-                let n = i16::from(huffr.read_bit());
-                *slot = if *slot > 0 { n } else { -n };
-            }
+        let mut m = nz_cur;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let n = u64::from(huffr.read_bit());
+            delta_mask |= n << idx;
         }
     }
 
-    eob
+    (eob, delta_mask)
 }
 
 #[inline]
@@ -1123,13 +1295,16 @@ fn jpg_encode_ac_prg_sa(
 }
 
 #[inline]
-fn jpg_decode_eobrun_sa(huffr: &mut BitReader<'_>, block: &mut [i16; 64], from: usize, to: usize) {
-    for slot in &mut block[from..=to] {
-        if *slot != 0 {
-            let n = i16::from(huffr.read_bit());
-            *slot = if *slot > 0 { n } else { -n };
-        }
+fn jpg_decode_eobrun_sa(huffr: &mut BitReader<'_>, nz_mask: u64) -> u64 {
+    let mut delta_mask = 0u64;
+    let mut m = nz_mask;
+    while m != 0 {
+        let idx = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let n = u64::from(huffr.read_bit());
+        delta_mask |= n << idx;
     }
+    delta_mask
 }
 
 #[inline(always)]
@@ -2441,6 +2616,7 @@ pub fn decode_jpeg(
 
     let mut hpos = 0usize;
     let mut tile = BlockTile::new();
+    let mut delta_tile: Option<DeltaTile> = None;
 
     loop {
         let mut seg_type = 0x00u8;
@@ -2896,29 +3072,49 @@ pub fn decode_jpeg(
                     JpegType::Progressive => {
                         let aci = geom.cmpnfo[cmp].huffac;
                         let max_eob = i32::from(huff.max_eobrun[1][aci]);
-                        let bc = coeffs.band_stride(cmp, geom.cmpnfo[cmp].bc);
+                        let geom_bc = geom.cmpnfo[cmp].bc;
+                        let bc = coeffs.band_stride(cmp, geom_bc);
                         let shift = 1i32 << scan.cs_sal;
+                        let dt = delta_tile.get_or_insert_with(DeltaTile::new);
                         while sta == 0 {
-                            let tile_blk = tile.get_block_mut(
+                            let tbase = dpos & !31;
+                            let slot = dpos & 31;
+                            if dt.is_dirty() && dt.base != tbase {
+                                if let Some(fail_dpos) =
+                                    dt.flush_to(&mut coeffs.colldata[cmp], bc, shift)
+                                {
+                                    dpos = fail_dpos;
+                                    sta = -1;
+                                    break;
+                                }
+                            }
+                            dt.base = tbase;
+                            dt.len = 32.min(geom_bc - tbase);
+                            let (tile_blk, nz_mask) = tile.get_block_and_mask(
                                 &coeffs.colldata[cmp],
                                 bc,
                                 dpos,
                                 scan.cs_from,
                                 scan.cs_to,
-                                0,
                             );
-                            let eob = if eobrun == 0 {
+                            let (eob, delta_mask) = if eobrun == 0 {
                                 let mut trailing_zrl = false;
-                                let e = jpg_decode_ac_prg_sa(
+                                let (e, dm) = jpg_decode_ac_prg_sa(
                                     &mut huffr,
                                     &huff.trees[1][aci],
                                     tile_blk,
+                                    nz_mask,
                                     &mut eobrun,
                                     scan.cs_from,
                                     scan.cs_to,
                                     &mut trailing_zrl,
                                 );
                                 if e < 0 {
+                                    if let Some(fail_dpos) =
+                                        dt.flush_to(&mut coeffs.colldata[cmp], bc, shift)
+                                    {
+                                        dpos = fail_dpos;
+                                    }
                                     sta = -1;
                                     break;
                                 }
@@ -2945,34 +3141,15 @@ pub fn decode_jpeg(
                                 } else {
                                     peobrun = 0;
                                 }
-                                e
+                                (e, dm)
                             } else {
-                                jpg_decode_eobrun_sa(
-                                    &mut huffr,
-                                    tile_blk,
-                                    scan.cs_from,
-                                    scan.cs_to,
-                                );
+                                let dm = jpg_decode_eobrun_sa(&mut huffr, nz_mask);
                                 eobrun -= 1;
-                                0
+                                (0, dm)
                             };
 
-                            for (off, &val) in
-                                tile_blk[scan.cs_from..=scan.cs_to].iter().enumerate()
-                            {
-                                if val != 0 {
-                                    let delta = i32::from(val) * shift;
-                                    let idx = (scan.cs_from + off) * bc + dpos;
-                                    let cur = i32::from(coeffs.colldata[cmp][idx]);
-                                    let Some(updated) = checked_short(cur + delta) else {
-                                        sta = -1;
-                                        break;
-                                    };
-                                    coeffs.colldata[cmp][idx] = updated;
-                                }
-                            }
-                            if sta == -1 {
-                                break;
+                            if delta_mask != 0 {
+                                dt.record_block(slot, tile_blk, delta_mask);
                             }
 
                             sta = if eob < 0 {
@@ -2980,11 +3157,25 @@ pub fn decode_jpeg(
                             } else {
                                 jpg_next_mcuposn(geom, scan, cmp, &mut dpos, &mut rstw)
                             };
-                            if sta != 0 && eobrun > 0 {
-                                sta = -1;
+                            if sta != 0 {
+                                if let Some(fail_dpos) =
+                                    dt.flush_to(&mut coeffs.colldata[cmp], bc, shift)
+                                {
+                                    dpos = fail_dpos;
+                                    sta = -1;
+                                } else if eobrun > 0 {
+                                    sta = -1;
+                                }
                                 break;
                             }
-                            if sta == 0 && huffr.peof() > max_peof {
+                            if huffr.peof() > max_peof {
+                                if let Some(fail_dpos) =
+                                    dt.flush_to(&mut coeffs.colldata[cmp], bc, shift)
+                                {
+                                    dpos = fail_dpos;
+                                    sta = -1;
+                                    break;
+                                }
                                 return finish_truncated_decode(
                                     &bufs.hdrdata,
                                     hpos,
@@ -3459,6 +3650,215 @@ mod tests {
             }
 
             assert_eq!(bw_cr.into_bytes(), bw_ref.into_bytes(), "len={len}");
+        }
+    }
+
+    #[test]
+    fn delta_tile_flush_ordering_and_partial_tail() {
+        for &len in &[32usize, 13] {
+            let stride = 64usize;
+            let base = if len == 32 { 32 } else { 0 };
+            let mut flat = vec![0i16; 64 * stride];
+            let shift = 1i32 << 10; // 1024
+
+            // Happy path: record +1 and -1 deltas and verify flush updates and clears state.
+            let mut dt = DeltaTile::new();
+            dt.base = base;
+            dt.len = len;
+            let mut blk = [0i16; 64];
+            blk[2] = 5;
+            blk[17] = -3;
+            flat[2 * stride + base + 1] = 200;
+            flat[17 * stride + base + (len - 1)] = -300;
+            dt.record_block(1, &blk, 1u64 << 2);
+            dt.record_block(len - 1, &blk, 1u64 << 17);
+            assert_eq!(dt.flush_to(&mut flat, stride, shift), None);
+            assert!(!dt.is_dirty());
+            assert_eq!(flat[2 * stride + base + 1], 200 + 1024);
+            assert_eq!(flat[17 * stride + base + (len - 1)], -300 - 1024);
+
+            // Overflow ordering: band 2 overflows at slot 10, band 20 overflows earlier at slot 3.
+            // Band 5 has a valid delta and must NOT be committed when the tile overflows.
+            let mut flat_ovf = vec![0i16; 64 * stride];
+            flat_ovf[5 * stride + base + 2] = 100;
+            flat_ovf[2 * stride + base + 10] = i16::MAX;
+            flat_ovf[20 * stride + base + 3] = i16::MIN;
+            let mut b5 = [0i16; 64];
+            b5[5] = 1;
+            let mut b2 = [0i16; 64];
+            b2[2] = 1;
+            let mut b20 = [0i16; 64];
+            b20[20] = -1;
+            dt.record_block(2, &b5, 1u64 << 5);
+            dt.record_block(10, &b2, 1u64 << 2);
+            dt.record_block(3, &b20, 1u64 << 20);
+            assert_eq!(dt.flush_to(&mut flat_ovf, stride, shift), Some(base + 3));
+            assert!(!dt.is_dirty());
+            assert_eq!(flat_ovf[5 * stride + base + 2], 100);
+            assert_eq!(flat_ovf[2 * stride + base + 10], i16::MAX);
+            assert_eq!(flat_ovf[20 * stride + base + 3], i16::MIN);
+        }
+    }
+
+    #[test]
+    fn jpg_decode_ac_prg_sa_nz_mask_matches_reference() {
+        fn ref_sa(
+            huffr: &mut BitReader<'_>,
+            actree: &HuffTree,
+            block: &mut [i16; 64],
+            eobrun: &mut i32,
+            from: usize,
+            to: usize,
+            trailing_zrl: &mut bool,
+        ) -> (i32, u64) {
+            let mut bpos = from;
+            let mut eob = to as i32;
+            *trailing_zrl = false;
+            if *eobrun == 0 {
+                while bpos <= to {
+                    let hc = jpg_next_huffcode(huffr, actree);
+                    if hc < 0 {
+                        return (-1, 0);
+                    }
+                    let l = lbits_u8(hc as u8, 4) as i32;
+                    let r = rbits_u8(hc as u8, 4);
+                    if l == 15 || r > 0 {
+                        let mut z = l;
+                        let v = if r == 0 {
+                            *trailing_zrl = true;
+                            0i16
+                        } else if r == 1 {
+                            *trailing_zrl = false;
+                            if huffr.read_bit() == 0 { -1 } else { 1 }
+                        } else {
+                            return (-1, 0);
+                        };
+                        loop {
+                            if block[bpos] == 0 {
+                                if z > 0 {
+                                    z -= 1;
+                                } else {
+                                    block[bpos] = v;
+                                    bpos += 1;
+                                    break;
+                                }
+                            } else {
+                                let n = i16::from(huffr.read_bit());
+                                block[bpos] = if block[bpos] > 0 { n } else { -n };
+                            }
+                            if bpos >= to {
+                                return (-1, 0);
+                            }
+                            bpos += 1;
+                        }
+                    } else {
+                        eob = bpos as i32;
+                        let s = l as u32;
+                        let n = huffr.read(s as i32);
+                        *eobrun = e_devli_fast(s, n);
+                        break;
+                    }
+                }
+            }
+            if *eobrun > 0 {
+                for slot in &mut block[bpos..=to] {
+                    if *slot != 0 {
+                        let n = i16::from(huffr.read_bit());
+                        *slot = if *slot > 0 { n } else { -n };
+                    }
+                }
+            }
+            let mut dm = 0u64;
+            for (idx, &cur) in block.iter().enumerate() {
+                if (from..=to).contains(&idx) && cur != 0 {
+                    dm |= 1u64 << idx;
+                }
+            }
+            (eob, dm)
+        }
+
+        // Build a tiny Huffman tree: 0 -> 0x00 (EOB), 10 -> 0x01 (run=0,±1),
+        // 110 -> 0xF0 (ZRL), 111 -> 0x21 (run=2,±1).
+        let mut huff = DecodeHuffTables::default();
+        let mut seg = [0u8; 16 + 4];
+        seg[0] = 1; // 1-bit: 0x00
+        seg[1] = 1; // 2-bit: 0x01
+        seg[2] = 2; // 3-bit: 0xF0, 0x21
+        seg[16] = 0x00;
+        seg[17] = 0x01;
+        seg[18] = 0xF0;
+        seg[19] = 0x21;
+        jpg_build_huffcodes_with_mask(
+            &seg[..16],
+            &seg[16..],
+            None,
+            Some(&mut huff.trees[1][0]),
+            None,
+        );
+
+        // Cases: (from, to, init_eobrun, bytes, nonzero slots)
+        type SaCase<'a> = (usize, usize, i32, &'a [u8], &'a [(usize, i16)]);
+        let cases: &[SaCase<'_>] = &[
+            (63, 63, 0, &[0b1010_0000], &[]),
+            (63, 63, 0, &[0b1000_0000], &[(63, -2)]),
+            (63, 63, 0, &[0b0100_0000], &[(63, 3)]),
+            (1, 30, 0, &[0b1101_0111, 0b1101_0000, 0xAA], &[(3, 2), (7, -4), (20, 1)]),
+            (1, 10, 0, &[0b1101_1100, 0x55], &[(2, 5), (9, -5)]), // ZRL overflow past `to`
+            (1, 20, 0, &[0b1111_1010, 0b0101_1100], &[(1, 3), (4, -3), (12, 2)]),
+            (1, 20, 3, &[0b1010_1100], &[(2, 4), (5, -1), (15, 7)]), // eobrun > 0 tail
+        ];
+
+        for (ci, &(from, to, init_eob, bytes, slots)) in cases.iter().enumerate() {
+            let mut blk_fast = [0i16; 64];
+            let mut blk_ref = [0i16; 64];
+            let mut nz_mask = 0u64;
+            for &(idx, val) in slots {
+                blk_fast[idx] = val;
+                blk_ref[idx] = val;
+                nz_mask |= 1u64 << idx;
+            }
+            let mut hr_fast = BitReader::new(bytes);
+            let mut hr_ref = BitReader::new(bytes);
+            let mut eob_fast = init_eob;
+            let mut eob_ref = init_eob;
+            let mut tz_fast = false;
+            let mut tz_ref = false;
+
+            let (ef, dmf) = jpg_decode_ac_prg_sa(
+                &mut hr_fast,
+                &huff.trees[1][0],
+                &mut blk_fast,
+                nz_mask,
+                &mut eob_fast,
+                from,
+                to,
+                &mut tz_fast,
+            );
+            let (er, dmr) = ref_sa(
+                &mut hr_ref,
+                &huff.trees[1][0],
+                &mut blk_ref,
+                &mut eob_ref,
+                from,
+                to,
+                &mut tz_ref,
+            );
+            assert_eq!(ef, er, "case {ci} eob");
+            if ef >= 0 {
+                assert_eq!(dmf, dmr, "case {ci} delta_mask");
+                assert_eq!(tz_fast, tz_ref, "case {ci} trailing_zrl");
+                assert_eq!(eob_fast, eob_ref, "case {ci} eobrun");
+                assert_eq!(hr_fast.getpos(), hr_ref.getpos(), "case {ci} pos");
+                assert_eq!(hr_fast.getbitp(), hr_ref.getbitp(), "case {ci} bitp");
+            }
+            // Also verify jpg_decode_eobrun_sa matches ref_sa when init_eob > 0.
+            if init_eob > 0 {
+                let mut hr_eob = BitReader::new(bytes);
+                let dm_eob = jpg_decode_eobrun_sa(&mut hr_eob, nz_mask);
+                assert_eq!(dm_eob, dmr, "case {ci} eobrun_sa mask");
+                assert_eq!(hr_eob.getpos(), hr_ref.getpos(), "case {ci} eobrun_sa pos");
+                assert_eq!(hr_eob.getbitp(), hr_ref.getbitp(), "case {ci} eobrun_sa bitp");
+            }
         }
     }
 }
