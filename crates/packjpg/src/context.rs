@@ -197,9 +197,23 @@ pub struct ScanParams {
     pub rsti: usize,
 }
 
+#[inline(always)]
+pub const fn compute_band_stride(bc: usize) -> usize {
+    if bc >= 512 && bc <= usize::MAX / 2 && ((bc * 2) & 0x01FF) == 0 {
+        if bc <= usize::MAX - 96 {
+            bc + 96
+        } else {
+            bc
+        }
+    } else {
+        bc
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CoeffStorage {
     pub colldata: [Vec<i16>; 4],
+    pub band_stride: [usize; 4],
     pub zdstdata: [Vec<u8>; 4],
     pub eobxhigh: [Vec<u8>; 4],
     pub eobyhigh: [Vec<u8>; 4],
@@ -214,6 +228,7 @@ impl Default for CoeffStorage {
     fn default() -> Self {
         Self {
             colldata: std::array::from_fn(|_| Vec::new()),
+            band_stride: [0; 4],
             zdstdata: std::array::from_fn(|_| Vec::new()),
             eobxhigh: std::array::from_fn(|_| Vec::new()),
             eobyhigh: std::array::from_fn(|_| Vec::new()),
@@ -228,22 +243,30 @@ impl Default for CoeffStorage {
 
 impl CoeffStorage {
     #[inline(always)]
+    pub const fn band_stride(&self, cmp: usize, bc: usize) -> usize {
+        let s = self.band_stride[cmp];
+        if s == 0 { bc } else { s }
+    }
+
+    #[inline(always)]
     pub fn band(&self, cmp: usize, bpos: usize, bc: usize) -> &[i16] {
-        let start = bpos * bc;
+        let start = bpos * self.band_stride(cmp, bc);
         &self.colldata[cmp][start..start + bc]
     }
 
     #[inline(always)]
     pub fn band_mut(&mut self, cmp: usize, bpos: usize, bc: usize) -> &mut [i16] {
-        let start = bpos * bc;
+        let start = bpos * self.band_stride(cmp, bc);
         &mut self.colldata[cmp][start..start + bc]
     }
 
     #[inline(always)]
     pub fn split_band_and_higher(&mut self, cmp: usize, bpos: usize, bc: usize) -> (&mut [i16], &[i16]) {
-        let split = (bpos + 1) * bc;
+        let stride = self.band_stride(cmp, bc);
+        let split = (bpos + 1) * stride;
         let (lo, hi) = self.colldata[cmp].split_at_mut(split);
-        (&mut lo[bpos * bc..], hi)
+        let start = bpos * stride;
+        (&mut lo[start..start + bc], hi)
     }
 }
 
